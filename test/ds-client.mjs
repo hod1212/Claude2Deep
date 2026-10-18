@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.js";
@@ -87,6 +87,36 @@ try {
   let r = spawnSync(process.execPath, [DS], { encoding: "utf8" });
   assert.equal(r.status, 0);
   assert.match(r.stdout, /node ds\.mjs task/);
+
+  // Regressão: chamado por symlink (tools/.bin em worktrees) ou caminho com "..", o cliente
+  // precisa EXECUTAR (antes saía com código 0 sem fazer nada).
+  const viaDots = join(dirname(DS), "..", "tools", "ds.mjs");
+  r = spawnSync(process.execPath, [viaDots], { encoding: "utf8" });
+  assert.match(r.stdout, /node ds\.mjs task/, "caminho com .. deve executar");
+  const linkDir = mkdtempSync(join(tmpdir(), "ds-link-"));
+  let link = join(linkDir, "ds.mjs");
+  let linked = true;
+  try {
+    symlinkSync(DS, link, "file");
+  } catch {
+    // Windows sem privilégio: uma junção de PASTA reproduz o mesmo cenário (caminho chamado ≠ real).
+    try {
+      symlinkSync(dirname(DS), join(linkDir, "bin"), "junction");
+      link = join(linkDir, "bin", "ds.mjs");
+    } catch (err) {
+      linked = false;
+      console.log(`(aviso: sem permissão para criar link aqui [${err.code}]; teste via link pulado)`);
+    }
+  }
+  if (linked) {
+    r = spawnSync(process.execPath, [link], { encoding: "utf8" });
+    assert.match(r.stdout, /node ds\.mjs task/, "chamado por symlink deve executar");
+    const noCreds = spawnSync(process.execPath, [link, "task", "--task", "x"], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: linkDir, USERPROFILE: linkDir, DS_URL: "", DS_TOKEN: "" },
+    });
+    assert.equal(noCreds.status, 3, "via symlink: deve agir (código 3 sem credencial), não sair com 0");
+  }
 
   // sem credencial -> código 3
   const emptyHome = mkdtempSync(join(tmpdir(), "ds-empty-"));

@@ -16,7 +16,7 @@ import { DASHBOARD_HTML } from "./dashboard.js";
 import * as dsClientModule from "../tools/ds.mjs";
 const DS_CLIENT_SOURCE = dsClientModule.default;
 
-const SERVER_INFO = { name: "deepseek-agent", version: "7.1.0" };
+const SERVER_INFO = { name: "deepseek-agent", version: "7.1.1" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 // O cliente do Claude desiste de uma chamada de ferramenta após ~60 s. Por isso cada chamada

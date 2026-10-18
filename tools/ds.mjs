@@ -32,7 +32,7 @@
 // Saída: resultado em arquivo + uma linha de resumo (ou o texto, se não houver --out).
 // Códigos de saída: 0 ok · 1 erro · 2 interrompido pelo PARAR do painel · 3 token ausente/expirado.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -309,8 +309,23 @@ function cmdLogin(a) {
   console.log(`ok · credencial salva em ${CONFIG}${exp ? ` · válida até ${new Date(exp).toISOString()}` : ""}`);
 }
 
-// Só executa quando rodado diretamente (`node ds.mjs ...`), não quando importado.
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Só executa quando rodado diretamente (`node ds.mjs ...`), não quando importado (o servidor
+// importa este arquivo nos testes). Compara os caminhos REAIS dos dois lados: chamado por um
+// symlink (ex.: tools/.bin em worktrees), argv[1] é o link e import.meta.url é o alvo.
+function realPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+const selfPath = fileURLToPath(import.meta.url);
+// Segunda garantia: se o arquivo chamado tem o mesmo nome deste, executa (nunca "sair com 0 sem
+// fazer nada"). Quem importa este módulo (testes do servidor) roda a partir de outro arquivo.
+const isMain =
+  Boolean(process.argv[1]) &&
+  (realPath(process.argv[1]) === realPath(selfPath) || basename(process.argv[1]) === basename(selfPath));
+if (isMain) {
   const HELP = readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1, 33).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
   const a = parseArgs(process.argv.slice(2));
   const commands = { task: cmdTask, batch: cmdBatch, upload: cmdUpload, usage: cmdUsage, login: cmdLogin };

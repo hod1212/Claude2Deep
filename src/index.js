@@ -16,7 +16,7 @@ import { DASHBOARD_HTML } from "./dashboard.js";
 import * as dsClientModule from "../tools/ds.mjs";
 const DS_CLIENT_SOURCE = dsClientModule.default;
 
-const SERVER_INFO = { name: "deepseek-agent", version: "7.0.0" };
+const SERVER_INFO = { name: "deepseek-agent", version: "7.1.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 // O cliente do Claude desiste de uma chamada de ferramenta após ~60 s. Por isso cada chamada
@@ -281,7 +281,8 @@ function instructionsFor(origin) {
       "(chamar DeepSeek → aplicar → rodar testes → corrigir) devem rodar num SCRIPT, não em turnos. Com shell: " +
       `chame deepseek_script_token, baixe o cliente com \`curl -so ds.mjs ${origin}/ds.mjs\`, rode ` +
       `\`node ds.mjs login --url ${origin} --token <token>\` e use \`node ds.mjs task --task-file p.md ` +
-      "--files a.js --out r.md` (espera sozinho e imprime 1 linha) dentro do seu script de laço. " +
+      "--files a.js --out r.md` (espera sozinho e imprime 1 linha) dentro do seu script de laço; para o script ler o resultado, use " +
+      "`--json` (1 linha JSON estável: id, finish, tokens, custo, arquivo), nunca a linha de resumo. " +
       "`node ds.mjs` sem argumentos mostra a ajuda. Nunca coloque o token em arquivos versionados.",
     `GASTO: não há max_tokens; o usuário acompanha em ${origin}/painel e pode PARAR. Se receber ` +
       "INTERROMPIDO, pare e consulte o usuário.",
@@ -613,7 +614,7 @@ const TOKEN_VIA_TASK = /^\s*__script_token__(?:\s+(\d+(?:\.\d+)?))?\s*$/; // "__
 
 async function callTool(params, env, origin, access = "master") {
   const args = params.arguments || {};
-  const ctx = { env, origin };
+  const ctx = { env, origin, script: access === "script" };
   switch (params.name) {
     case "deepseek_script_token":
       // Token de script não emite outro token: a renovação passa sempre pelo Claude no conector.
@@ -784,6 +785,7 @@ async function runScriptToken(args, ctx) {
       "  node ds.mjs task --task-file pedido.md --files src/a.js src/b.js --preset code --job X --step Y --out resposta.md",
       "  node ds.mjs batch --task-file pedido.md --item-files src/*.js --out-dir saida/",
       "  node ds.mjs task --task \"descreva\" --images tela.png --reasoning off --out desc.md",
+      "Em scripts, acrescente --json: imprime 1 linha JSON estável {ok, id, finish, in, out_tokens, cost, job, chars, file}.",
       "Códigos de saída: 0 ok · 1 erro · 2 PARAR acionado no painel · 3 token ausente/expirado.",
       "Rode `node ds.mjs` sem argumentos para a ajuda completa.",
       "",
@@ -981,15 +983,52 @@ function start(env, args, tool, userContent, { json = false, images = [] } = {})
 // --- apresentação dos resultados para o Claude ---
 
 /** Espera até WAIT_MS e formata o estado das chamadas `ids`. */
-async function present(ctx, ids, { offset = 0, batch = false, deliver } = {}) {
+async function present(ctx, ids, opts = {}) {
   const { env } = ctx;
   const states = await ledger(env).wait(ids, Number(env.TEST_WAIT_MS) || WAIT_MS);
+  for (const s of states) {
+    if (s.done && (s.ok || s.partial)) s.raw = await signedUrl(env, ctx.origin, "r", s.id, LINK_TTL_MS);
+    if (s.done && opts.deliver) s.deliver = opts.deliver;
+  }
+  const result = presentStates(states, ids, opts);
+  if (ctx.script) appendMeta(result, states);
+  return result;
+}
+
+/**
+ * Para chamadas de script (ds.mjs), anexa como ÚLTIMA linha os metadados em JSON. O cliente lê só
+ * essa linha: o texto gerado pelo DeepSeek (que aparece antes, na prévia ou no corpo) pode conter
+ * algo parecido com um rodapé "[ds id=N …]", um link /r/N ou "INTERROMPIDO", e não deve ser
+ * interpretado. O Claude no conector não recebe esta linha (não gasta tokens com ela).
+ */
+function appendMeta(result, states) {
+  const meta = { v: 1, ids: [], pending: [], links: {}, errors: {}, stopped: false, summary: {}, job: null };
+  for (const s of states) {
+    meta.ids.push(s.id);
+    if (s.job && s.job.name !== "(sem job)") meta.job = s.job;
+    if (!s.done) {
+      meta.pending.push(s.id);
+      continue;
+    }
+    if (s.raw) meta.links[s.id] = s.raw;
+    if (s.stopped) meta.stopped = true;
+    else if (!s.ok) meta.errors[s.id] = String(s.error || "erro").slice(0, 500);
+    if (s.ok) {
+      meta.summary[s.id] = {
+        finish: s.finish ?? null,
+        in: s.usage?.prompt_tokens ?? null,
+        out: s.usage?.completion_tokens ?? null,
+        cost: Number((s.cost || 0).toFixed(6)),
+        secs: s.ended && s.started ? Math.round((s.ended - s.started) / 1000) : null,
+      };
+    }
+  }
+  result.content[0].text += `\n[ds-meta] ${JSON.stringify(meta)}`;
+}
+
+function presentStates(states, ids, { offset = 0, batch = false } = {}) {
   const pending = states.filter((s) => !s.done);
   const done = states.filter((s) => s.done);
-  for (const s of done) {
-    if (s.ok || s.partial) s.raw = await signedUrl(env, ctx.origin, "r", s.id, LINK_TTL_MS);
-    if (deliver) s.deliver = deliver;
-  }
 
   if (!batch && ids.length === 1) {
     const s = states[0];

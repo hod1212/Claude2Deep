@@ -26,6 +26,8 @@
 //   --reasoning off|low|high|max     --temperature 0..2     --system "..."
 //   --job nome  --step rótulo
 //   --out arquivo (task)   --out-dir pasta (batch)   sem --out, o texto vai para a saída padrão
+//   --json                 saída estável para scripts: 1 linha JSON {ok, id, finish, in,
+//                          out_tokens, cost, job, chars, file|text}. Prefira isto a ler o resumo.
 //
 // Saída: resultado em arquivo + uma linha de resumo (ou o texto, se não houver --out).
 // Códigos de saída: 0 ok · 1 erro · 2 interrompido pelo PARAR do painel · 3 token ausente/expirado.
@@ -120,31 +122,56 @@ async function upload(creds, paths) {
   return body.files.map((f) => f.file_id);
 }
 
-const STOPPED = /INTERROMPIDO PELO USUÁRIO/;
-const PENDING = /AINDA EM EXECUÇÃO|EM EXECUÇÃO/;
-
-function idsIn(text) {
-  const ids = new Set();
-  for (const m of text.matchAll(/ds id=(\d+)|· id (\d+)|\/r\/(\d+)\?/g)) ids.add(Number(m[1] || m[2] || m[3]));
-  const pend = text.match(/ids=\[([\d,\s]+)\]/);
-  if (pend) for (const n of pend[1].split(/[,\s]+/).filter(Boolean)) ids.add(Number(n));
-  return [...ids];
+// Metadados estruturados que o servidor (v7.1+) anexa como ÚLTIMA linha das respostas a scripts.
+// Só eles são confiáveis: o texto gerado pelo DeepSeek aparece antes (prévia/corpo) e pode conter
+// coisas parecidas com rodapés, links /r/N ou "INTERROMPIDO".
+function parseMeta(text) {
+  const i = text.lastIndexOf("\n[ds-meta] ");
+  const line = i >= 0 ? text.slice(i + 11) : text.startsWith("[ds-meta] ") ? text.slice(10) : null;
+  if (line == null || line.includes("\n")) return null;
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
 }
 
-/** Espera todas as chamadas `ids` terminarem e devolve { id: URL de download }. */
+// Reserva para servidores antigos, sem [ds-meta]: usa as ÚLTIMAS ocorrências (o rodapé do
+// servidor vem depois do conteúdo). Menos confiável; atualize o servidor.
+function legacyMeta(text) {
+  const last = (re) => [...text.matchAll(re)].at(-1);
+  const pend = last(/ids=\[([\d,\s]+)\]/g);
+  const pending = /AINDA EM EXECUÇÃO|: EM EXECUÇÃO/.test(text) && pend ? pend[1].split(/[,\s]+/).filter(Boolean).map(Number) : [];
+  const footerId = last(/\[ds id=(\d+) /g);
+  const ids = [...new Set([...[...text.matchAll(/=== [^\n]*· id (\d+)/g)].map((m) => Number(m[1])), ...(footerId ? [Number(footerId[1])] : []), ...pending])];
+  const links = {};
+  for (const m of text.matchAll(/(https?:\/\/\S+?\/r\/(\d+)\?e=\d+&s=[\w-]+)/g)) if (ids.includes(Number(m[2]))) links[Number(m[2])] = m[1];
+  return { v: 0, ids, pending, links, errors: {}, stopped: text.startsWith("⛔ INTERROMPIDO"), summary: {}, job: null };
+}
+
+const metaOf = (text) => parseMeta(text) || legacyMeta(text);
+
+function describe(meta) {
+  const s = Object.values(meta.summary || {});
+  const sum = (k) => s.reduce((a, x) => a + (x[k] || 0), 0);
+  const ids = meta.ids.length === 1 ? `id=${meta.ids[0]}` : `ids=${meta.ids.join(",")}`;
+  const base = s.length ? `${ids} · in=${sum("in")} · out=${sum("out")} · ≈US$ ${sum("cost").toFixed(4)}` : ids;
+  const job = meta.job ? ` · job "${meta.job.name}": ${meta.job.calls} chamadas, ≈US$ ${Number(meta.job.cost || 0).toFixed(4)}` : "";
+  return base + job;
+}
+
+/** Espera todas as chamadas `ids` terminarem e devolve os metadados finais. */
 async function finish(creds, ids) {
   for (let round = 0; round < WAIT_ROUNDS; round++) {
     const r = await call(creds, "deepseek_wait", { ids, deliver: "link" });
-    if (STOPPED.test(r.text)) {
-      process.stderr.write(r.text.split("\n")[0] + "\n");
+    const meta = metaOf(r.text);
+    if (meta.stopped) {
+      process.stderr.write("ds: interrompido pelo PARAR do painel.\n");
       process.exit(2);
     }
-    if (!PENDING.test(r.text)) {
-      const links = {};
-      for (const m of r.text.matchAll(/(https?:\/\/\S+?\/r\/(\d+)\?e=\d+&s=[\w-]+)/g)) links[Number(m[2])] = m[1];
-      const errors = r.text.match(/=== .*?: ERRO ===\n[^\n]*/g) || [];
-      if (r.isError && !Object.keys(links).length) die(r.text.slice(0, 1500));
-      return { links, errors, summary: r.text.match(/\[ds lote[^\]]*\]|\[ds id=[^\]]*\]/)?.[0] || "", job: r.text.match(/\[job [^\]]*\]/)?.[0] || "" };
+    if (!meta.pending.length) {
+      if (r.isError && !Object.keys(meta.links).length) die(r.text.slice(0, 1500));
+      return meta;
     }
   }
   die("tempo máximo de espera esgotado; as chamadas continuam no servidor: " + ids.join(","));
@@ -190,20 +217,35 @@ async function cmdTask(a) {
     args.schema = readFileSync(a.one("schema-file"), "utf8");
   }
   const first = await call(creds, tool, args);
-  if (STOPPED.test(first.text)) die(first.text.split("\n")[0], 2);
-  if (first.isError && !PENDING.test(first.text)) die(first.text.slice(0, 1500));
-  const id = idsIn(first.text)[0];
-  if (!id) die("resposta inesperada do servidor:\n" + first.text.slice(0, 500));
+  const m0 = metaOf(first.text);
+  if (m0.stopped) die("interrompido pelo PARAR do painel.", 2);
+  const id = m0.ids[0];
+  if (!id) die(first.text.slice(0, 1500)); // erro antes de iniciar (validação, saldo etc.)
   const done = await finish(creds, [id]);
-  if (!done.links[id]) die(done.errors.join("\n") || `sem resultado para o id ${id}`);
+  if (!done.links[id]) die(done.errors[id] || `sem resultado para o id ${id}`);
   const text = await download(done.links[id]);
+  const finishReason = done.summary[id]?.finish;
+  const warn = finishReason === "length" ? " · ⚠ CORTADA pelo limite do modelo" : "";
   const out = a.one("out");
+  if (a.has("json")) {
+    // Saída estável para scripts: uma linha JSON (o texto vai para --out ou fica no campo "text").
+    const s = done.summary[id] || {};
+    const res = { ok: true, id, finish: s.finish ?? null, in: s.in ?? null, out_tokens: s.out ?? null, cost: s.cost ?? null, job: done.job?.name ?? null, chars: text.length };
+    if (out) {
+      writeFileSync(out, text);
+      res.file = resolve(out);
+    } else {
+      res.text = text;
+    }
+    console.log(JSON.stringify(res));
+    return;
+  }
   if (out) {
     writeFileSync(out, text);
-    console.log(`ok · ${done.summary} → ${resolve(out)} (${text.length} caracteres) ${done.job}`.trim());
+    console.log(`ok · ${describe(done)}${warn} → ${resolve(out)} (${text.length} caracteres)`);
   } else {
     process.stdout.write(text);
-    process.stderr.write(`\n${done.summary} ${done.job}\n`);
+    process.stderr.write(`\nds: ${describe(done)}${warn}\n`);
   }
 }
 
@@ -217,9 +259,10 @@ async function cmdBatch(a) {
   if (a.one("items-file")) args.items = JSON.parse(readFileSync(a.one("items-file"), "utf8"));
   if (a.one("shared-context-file")) args.shared_context = readFileSync(a.one("shared-context-file"), "utf8");
   const first = await call(creds, "deepseek_batch", args);
-  if (STOPPED.test(first.text)) die(first.text.split("\n")[0], 2);
-  if (first.isError && !PENDING.test(first.text) && !/· id \d+/.test(first.text)) die(first.text.slice(0, 1500));
-  const ids = idsIn(first.text);
+  const m0 = metaOf(first.text);
+  if (m0.stopped && !m0.ids.length) die("interrompido pelo PARAR do painel.", 2);
+  const ids = m0.ids;
+  if (!ids.length) die(first.text.slice(0, 1500));
   const done = await finish(creds, ids);
   const dir = a.one("out-dir") || "ds-saida";
   mkdirSync(dir, { recursive: true });
@@ -234,8 +277,13 @@ async function cmdBatch(a) {
     writeFileSync(join(dir, name), await download(done.links[id]));
     written.push(name);
   }
-  console.log(`ok · ${written.length}/${ids.length} resultados em ${resolve(dir)} · ${done.summary} ${done.job}`.trim());
-  for (const e of done.errors) console.log(e.replace(/\n/g, " "));
+  if (a.has("json")) {
+    console.log(JSON.stringify({ ok: written.length === ids.length, ids, dir: resolve(dir), files: written, errors: done.errors, job: done.job?.name ?? null }));
+    if (written.length < ids.length) process.exitCode = 1;
+    return;
+  }
+  console.log(`ok · ${written.length}/${ids.length} resultados em ${resolve(dir)} · ${describe(done)}`);
+  for (const [id, e] of Object.entries(done.errors)) console.log(`erro id=${id}: ${e.replace(/\n/g, " ")}`);
   if (written.length < ids.length) process.exitCode = 1;
 }
 

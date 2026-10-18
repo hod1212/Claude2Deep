@@ -404,6 +404,20 @@ const forged = stoken.replace(/\.[\w-]+$/, ".AAAAAAAAAAAAAAAAAAAAAAAA");
 assert.equal((await req("/mcp", { jsonrpc: "2.0", id: 4, method: "ping" }, { Authorization: "Bearer " + forged })).status, 404);
 const extended = stoken.replace(/^c2d_\d+/, "c2d_" + (exp + 3600e3));
 assert.equal((await req("/mcp", { jsonrpc: "2.0", id: 5, method: "ping" }, { Authorization: "Bearer " + extended })).status, 404, "não dá para estender a validade");
+// metadados estruturados só para scripts (o Claude no conector não paga por eles)
+reply = () => "conteúdo";
+sr = await (await asScript({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "deepseek_task", arguments: { task: "x", job: "meta" } } })).json();
+const metaLine = sr.result.content[0].text.split("\n").at(-1);
+assert.match(metaLine, /^\[ds-meta\] \{/);
+const meta = JSON.parse(metaLine.slice(10));
+assert.equal(meta.ids.length, 1);
+assert.deepEqual(meta.pending, []);
+assert.match(meta.links[meta.ids[0]], /\/r\/\d+\?e=/);
+assert.equal(meta.summary[meta.ids[0]].finish, "stop");
+assert.equal(meta.job.name, "meta");
+res = await call("deepseek_task", { task: "x" });
+assert.ok(!text(res).includes("[ds-meta]"), "conector não recebe [ds-meta]");
+
 // atalho para lista de ferramentas antiga
 res = await call("deepseek_task", { task: "__script_token__ 3" });
 assert.match(text(res), /c2d_\d+\./);

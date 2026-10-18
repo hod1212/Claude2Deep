@@ -1,0 +1,162 @@
+// Teste de ponta a ponta do cliente tools/ds.mjs: sobe o Worker num servidor HTTP local (com o
+// Ledger sobre node:sqlite e um DeepSeek falso) e roda o ds.mjs como processo separado, como um
+// script de laço real faria.
+import assert from "node:assert/strict";
+import http from "node:http";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import worker from "../src/index.js";
+import { LedgerCore } from "../src/ledger-core.js";
+
+const DS = fileURLToPath(new URL("../tools/ds.mjs", import.meta.url));
+
+function fakeSql() {
+  const db = new DatabaseSync(":memory:");
+  return { exec: (q, ...p) => { const rows = db.prepare(q).all(...p); return { toArray: () => rows }; } };
+}
+
+let calls = [];
+let reply = () => "ok";
+const enc = new TextEncoder();
+const chunk = (o) => enc.encode(`data: ${JSON.stringify(o)}\n\n`);
+async function fakeFetch(url, init) {
+  const body = JSON.parse(init.body);
+  calls.push(body);
+  const { text, delayMs = 0 } = reply(body);
+  // Stream lento opcional (exercita o caminho "AINDA EM EXECUÇÃO" + deepseek_wait).
+  const parts = [...text];
+  const stream = new ReadableStream({
+    async pull(ctrl) {
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      if (init.signal?.aborted) return ctrl.error(new Error("aborted"));
+      if (parts.length) return ctrl.enqueue(chunk({ model: body.model, choices: [{ delta: { content: parts.splice(0, 5).join("") } }] }));
+      ctrl.enqueue(chunk({ model: body.model, choices: [{ delta: {}, finish_reason: "stop" }] }));
+      ctrl.enqueue(chunk({ model: body.model, choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+      ctrl.close();
+    },
+  });
+  return new Response(stream, { status: 200 });
+}
+
+const env = { MCP_SECRET: "s3cret", DEEPSEEK_API_KEY: "sk-test", TEST_WAIT_MS: "300" };
+const core = new LedgerCore(fakeSql(), env, fakeFetch);
+env.LEDGER = { idFromName: () => "global", get: () => core };
+
+const server = http.createServer(async (req, res) => {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const r = await worker.fetch(
+    new Request(`http://${req.headers.host}${req.url}`, {
+      method: req.method,
+      headers: req.headers,
+      body: ["GET", "HEAD"].includes(req.method) ? undefined : Buffer.concat(chunks),
+    }),
+    env
+  );
+  res.writeHead(r.status, Object.fromEntries(r.headers));
+  res.end(Buffer.from(await r.arrayBuffer()));
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+const master = (name, args) =>
+  fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer s3cret" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  }).then((r) => r.json());
+
+const work = mkdtempSync(join(tmpdir(), "ds-client-"));
+const home = mkdtempSync(join(tmpdir(), "ds-home-"));
+// O servidor HTTP roda neste processo: o ds.mjs precisa rodar de forma assíncrona.
+const run = (args, h = home) =>
+  new Promise((resolve) => {
+    import("node:child_process").then(({ execFile }) => {
+      execFile(process.execPath, [DS, ...args], { cwd: work, env: { ...process.env, HOME: h, USERPROFILE: h } }, (err, stdout, stderr) =>
+        resolve({ code: err ? err.code : 0, stdout, stderr })
+      );
+    });
+  });
+
+try {
+  // ajuda sem argumentos
+  let r = spawnSync(process.execPath, [DS], { encoding: "utf8" });
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /node ds\.mjs task/);
+
+  // sem credencial -> código 3
+  const emptyHome = mkdtempSync(join(tmpdir(), "ds-empty-"));
+  let out = await run(["task", "--task", "x"], emptyHome);
+  assert.equal(out.code, 3, out.stderr);
+  assert.match(out.stderr, /deepseek_script_token/);
+
+  // token emitido pelo conector + login
+  const t = (await master("deepseek_script_token", { hours: 1 })).result.content[0].text;
+  const token = t.match(/(c2d_\d+\.[\w-]+)/)[1];
+  out = await run(["login", "--url", base + "/mcp", "--token", token]);
+  assert.equal(out.code, 0, out.stderr);
+  assert.ok(existsSync(join(home, ".claude2deep.json")));
+
+  // o próprio servidor distribui o cliente (no Node o build não embute o texto: 503)
+  assert.ok([200, 503].includes((await fetch(`${base}/ds.mjs`)).status));
+
+  writeFileSync(join(work, "a.js"), "export const a = 1;\n");
+  writeFileSync(join(work, "b.js"), "export const b = 2;\n");
+  writeFileSync(join(work, "pedido.md"), "Gere testes para o arquivo.");
+  writeFileSync(join(work, "tela.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]));
+
+  // task com arquivo, resposta lenta (passa da espera de 300 ms -> deepseek_wait automático)
+  calls = [];
+  reply = () => ({ text: "RESULTADO-" + "x".repeat(40), delayMs: 60 });
+  out = await run(["task", "--task-file", "pedido.md", "--files", "a.js", "--preset", "code", "--job", "e2e", "--out", "r.md"]);
+  assert.equal(out.code, 0, out.stderr + out.stdout);
+  assert.match(out.stdout, /^ok · \[ds id=\d+ · fim=stop/);
+  assert.equal(out.stdout.trim().split("\n").length, 1, "uma linha de resumo");
+  assert.equal(readFileSync(join(work, "r.md"), "utf8"), "RESULTADO-" + "x".repeat(40));
+  assert.match(calls[0].messages[1].content, /### Arquivo: a\.js/);
+  assert.match(calls[0].messages[0].content, /código de produção/);
+
+  // sem --out: texto na saída padrão
+  reply = () => ({ text: "direto" });
+  out = await run(["task", "--task", "diga direto", "--reasoning", "off"]);
+  assert.equal(out.stdout, "direto");
+  assert.deepEqual(calls.at(-1).thinking, { type: "disabled" });
+
+  // imagem local
+  reply = () => ({ text: "vi a imagem" });
+  out = await run(["task", "--task", "descreva", "--images", "tela.png", "--out", "img.md"]);
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(calls.at(-1).messages[1].content[1].type, "image_url");
+
+  // lote: um arquivo de saída por item
+  calls = [];
+  reply = (b) => ({ text: "testes de " + b.messages[1].content.match(/### Arquivo: (\S+)/)[1], delayMs: 20 });
+  out = await run(["batch", "--task", "gere testes", "--item-files", "a.js", "b.js", "--out-dir", "saida"]);
+  assert.equal(out.code, 0, out.stderr + out.stdout);
+  assert.match(out.stdout, /^ok · 2\/2 resultados/);
+  assert.equal(readFileSync(join(work, "saida", "a.js.out.md"), "utf8"), "testes de a.js");
+  assert.equal(readFileSync(join(work, "saida", "b.js.out.md"), "utf8"), "testes de b.js");
+
+  // upload avulso
+  out = await run(["upload", "a.js", "tela.png"]);
+  assert.match(out.stdout, /^f\d+\ta\.js\nf\d+\ttela\.png\n$/);
+
+  // PARAR -> código 2
+  core.setStopped(true);
+  out = await run(["task", "--task", "x", "--out", "z.md"]);
+  assert.equal(out.code, 2, out.stderr);
+  core.setStopped(false);
+
+  // token adulterado -> código 3
+  writeFileSync(join(home, ".claude2deep.json"), JSON.stringify({ url: base, token: token.replace(/\.[\w-]+$/, ".AAAAAAAAAAAAAAAAAAAAAAAA") }));
+  out = await run(["usage"]);
+  assert.equal(out.code, 3, out.stderr);
+
+  console.log("ds-client: all passed");
+} finally {
+  server.close();
+}

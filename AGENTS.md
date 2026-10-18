@@ -34,6 +34,8 @@ DeepSeek  POST {DEEPSEEK_BASE_URL}/chat/completions   (src/deepseek.js)
 | `src/ledger-core.js` | Lógica testável: `start`, `wait`, `run`, `state`, `execute`, `summary`, `setStopped`, `reset`, `addFiles`, `getFiles`, `getResults`, `resultText` |
 | `src/deepseek.js` | `MODEL` fixo, cliente de streaming, tabela de preços (`PRICES`) e `costOf` |
 | `src/dashboard.js` | HTML/JS do painel, servido em `GET /painel` |
+| `tools/ds.mjs` | Cliente de linha de comando para scripts (também servido em `GET /ds.mjs`) |
+| `test/ds-client.mjs` | Teste de ponta a ponta do `ds.mjs` contra o Worker em HTTP local |
 | `test/smoke.mjs` | Testes (Node ≥ 22.13, usa `node:sqlite` para simular o SQLite do DO) |
 | `wrangler.toml` | Config do Worker, vars, binding `LEDGER` e migração `new_sqlite_classes` |
 
@@ -56,7 +58,8 @@ DeepSeek  POST {DEEPSEEK_BASE_URL}/chat/completions   (src/deepseek.js)
     - O contexto é montado no servidor (`material()` + `compose()`); no lote, o prefixo comum (tarefa + contexto comum) vem antes do item, para aproveitar o cache de contexto do DeepSeek.
 12. **Entrada tolerante.** Clientes com schema antigo mandam listas como texto. `asList`/`asIntList` aceitam `["f1"]`, `'["f1"]'` e `'f1, f2'` em `files`, `item_files`, `use_results` e `ids` (`items` só como array JSON).
 13. **Imagens (v6).** O upload detecta o tipo pelos *bytes* (`sniff()`), não pela extensão: JPEG/PNG/GIF/WebP viram `kind='image'`, guardados em base64 em pedaços de 1 M caracteres (`file_chunks`; valores do SQLite do DO têm limite de 2 MB). Vídeo (MP4/MOV/WebM/AVI) e HEIC/AVIF são recusados com 415 e instruções (extrair quadros com ffmpeg / converter para JPEG). Com imagens, o `content` do usuário vira lista `[{type:"text"}, {type:"image_url", image_url:{url}}...]` (data URL ou http(s)), **na ordem pedida**, e o texto ganha a lista "Imagens anexadas (na ordem)". Imagens em `files` são roteadas como imagem automaticamente; em `item_files`, cada imagem vira um item. Limites: 10 MB por imagem, 40 MB por envio, 50 imagens por chamada. Validado com o DeepSeek real (raciocínio `off` e padrão).
-14. **Rodapé compacto:** `[ds id=N · fim=… · in=… · out=… · ≈US$ … · Ns · raw: URL]` + `[job "x": …]`. Mantenha curto: o Claude lê isso em toda chamada.
+14. **Tokens de script + cliente `tools/ds.mjs` (v7): tirar laços de dentro do Claude.** O custo dominante de uma sessão longa é o reenvio do contexto a cada turno; laços mecânicos (pedir → aplicar → testar → corrigir) não devem ser turnos. `deepseek_script_token` (ou `deepseek_task` com `__script_token__ [horas]`) emite `c2d_<exp>.<HMAC(st::exp)>`, válido 1–24 h. `authorizedMcp()` devolve `"master"` (senha do conector) ou `"script"`; tokens de script acionam **só** as ferramentas MCP (painel → 401), não emitem outros tokens, obedecem ao PARAR e morrem se o `MCP_SECRET` for trocado. O cliente `tools/ds.mjs` (Node ≥ 18, sem dependências) é embutido no Worker como **texto** (regra `[[rules]] type="Text"` no `wrangler.toml`) e servido em `GET /ds.mjs`, então qualquer projeto o obtém na versão certa com `curl -so ds.mjs <origem>/ds.mjs`. Ele guarda a credencial em `~/.claude2deep.json` (fora do projeto), faz upload, chama, **espera sozinho** (`deepseek_wait` com `deliver:"link"`), baixa o texto completo pelo link `raw` e imprime uma linha. Códigos de saída: 0 ok, 1 erro, 2 PARAR, 3 token ausente/expirado. As instruções de `initialize` explicam esse fluxo para toda sessão nova (linha AUTOMAÇÃO).
+15. **Rodapé compacto:** `[ds id=N · fim=… · in=… · out=… · ≈US$ … · Ns · raw: URL]` + `[job "x": …]`. Mantenha curto: o Claude lê isso em toda chamada.
 
 ## Ferramentas MCP expostas
 
@@ -67,11 +70,12 @@ DeepSeek  POST {DEEPSEEK_BASE_URL}/chat/completions   (src/deepseek.js)
 | `deepseek_json` | `task`, `schema`, `context` | `response_format: json_object`; valida/normaliza JSON no retorno |
 | `deepseek_wait` | `ids[]`, `offset`, `deliver` | Espera ≤40 s por todos os ids; devolve concluídos e lista pendentes; reemite links |
 | `deepseek_upload_url` | — | URL assinada (60 min) + exemplo de `curl` para enviar arquivos |
+| `deepseek_script_token` | `hours?` | Token temporário para scripts (só com a senha do conector; ver decisão 14) |
 | `deepseek_usage` | `job?` | Totais, 24 h, jobs, estado do PARAR |
 
 Comuns (task/batch/json): `images`, `files`, `use_results`, `job`, `step`, `preset` (`general|code|extract|draft|translate|summarize|review`), `reasoning` (`off|low|high|max`), `temperature` (só com `off`), `system`, `deliver` (`inline|link`).
 
-Rotas HTTP além de `/mcp`: `GET /` (texto fixo), `GET /painel`, `POST /painel/api`, `POST /u?e&s` (upload assinado), `GET /r/<id>?e&s` (download assinado).
+Rotas HTTP além de `/mcp`: `GET /` (texto fixo), `GET /painel`, `POST /painel/api`, `POST /u?e&s` (upload assinado), `GET /r/<id>?e&s` (download assinado), `GET /ds.mjs` (cliente de linha de comando, público).
 
 ## Instalar para o usuário (roteiro para o agente)
 

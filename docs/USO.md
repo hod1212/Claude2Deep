@@ -70,7 +70,7 @@ Quando há um **job** (veja abaixo), aparece também o acumulado daquele trabalh
 
 ## As ferramentas
 
-O Claude ganha seis ferramentas. **Você não precisa digitar os nomes**: basta descrever o que quer, e o Claude escolhe. Os nomes ajudam quando você quer ser específico.
+O Claude ganha sete ferramentas. **Você não precisa digitar os nomes**: basta descrever o que quer, e o Claude escolhe. Os nomes ajudam quando você quer ser específico.
 
 | Ferramenta | Para que serve | Exemplo de pedido |
 |---|---|---|
@@ -79,6 +79,7 @@ O Claude ganha seis ferramentas. **Você não precisa digitar os nomes**: basta 
 | **deepseek_json** | Resposta em **JSON** (dados organizados, que o Claude transforma em tabela). | "Use o DeepSeek para extrair partes, valor e vigência destes contratos." |
 | **deepseek_wait** | Busca o resultado de tarefas demoradas e pega textos grandes em partes. | O Claude usa sozinho quando precisa. |
 | **deepseek_upload_url** | Gera um link para o Claude enviar arquivos ao servidor com `curl` (Claude Code). | O Claude usa sozinho: "gere testes para os arquivos de src/". |
+| **deepseek_script_token** | Token temporário para scripts automatizarem laços sem gastar turnos do Claude (Claude Code). | "Faça isso num script com o ds.mjs." |
 | **deepseek_usage** | Mostra quanto já foi gasto e se o PARAR está ativo. | "Quanto já gastei com o DeepSeek hoje?" |
 
 ---
@@ -136,6 +137,42 @@ Cada palavra que o Claude **escreve** custa caro para o seu plano. Por isso o Cl
 - **Salvar sem reescrever:** para gravar um resultado num arquivo, o Claude baixa pelo link `raw` com `curl -o`, em vez de digitar o texto de novo.
 
 Você não precisa pedir nada disso: o servidor explica essas técnicas ao Claude. Mas pode reforçar: *"envie os arquivos por link em vez de colar"*.
+
+---
+
+## Automação: a maior economia (Claude Code)
+
+**Por que importa:** a cada turno (cada vez que o Claude age e recebe uma resposta), ele relê a conversa inteira. Em sessões longas, como o desenvolvimento de um jogo, isso pode ser centenas de milhares de tokens **por turno**. Um laço mecânico do tipo "pedir código ao DeepSeek → aplicar → rodar os testes → mandar o erro de volta → repetir" pode custar 5, 10, 20 turnos.
+
+**A solução:** esse laço roda num **script**, e o Claude só entra no começo (montar o pedido) e no fim (revisar). O laço inteiro custa **1 turno**, não importa quantas voltas dê.
+
+Como funciona, sem você configurar nada:
+
+1. O Claude pede ao servidor um **token de script temporário** (ferramenta `deepseek_script_token`). Ele vale por algumas horas e expira sozinho.
+2. Ele baixa o cliente `ds.mjs` direto do seu servidor e faz o login com o token.
+3. O script de laço chama o `ds.mjs`, que envia arquivos, chama o DeepSeek, espera e salva o resultado num arquivo, imprimindo só uma linha de resumo.
+
+**Segurança do token:**
+- Serve **só** para acionar o DeepSeek: não abre o painel, não emite outros tokens, **obedece ao PARAR** e aparece no painel como qualquer chamada.
+- Fica salvo em `~/.claude2deep.json`, fora da pasta do projeto, para não ir parar no Git.
+- Expira em até 24 h. Se você trocar a senha do servidor, todos os tokens morrem na hora.
+
+**Exemplo real:** num teste, um script pediu ao DeepSeek uma função, aplicou, rodou os testes e verificaria o erro para pedir correção, tudo numa única ação do Claude. Custo do DeepSeek: US$ 0,0005.
+
+Pedidos que acionam isso:
+
+> Monte um script que gere o código com o DeepSeek, rode `npm run check` e, se falhar, mande o erro de volta ao DeepSeek até passar (máximo 5 voltas). Use o ds.mjs.
+
+> Gere a documentação de todos os arquivos de src/ com o DeepSeek, via script, salvando em docs/api/.
+
+Comandos do cliente (o Claude conhece; ficam aqui como referência):
+
+```bash
+node ds.mjs task --task-file pedido.md --files src/a.js --preset code --out resposta.md
+node ds.mjs batch --task-file pedido.md --item-files src/*.js --out-dir saida/
+node ds.mjs task --task "descreva a tela" --images tela.png --reasoning off --out desc.md
+node ds.mjs usage
+```
 
 ---
 

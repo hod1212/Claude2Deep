@@ -16,6 +16,7 @@ Você cadastra uma vez e ele funciona no **claude.ai**, nos **apps** (desktop e 
 
 - 🧠➡️🦾 **Delegação:** o Claude manda ao DeepSeek rascunhos, códigos, testes, traduções, resumos e extrações de dados.
 - ⚡ **Sempre o DeepSeek-V4.1-Flash**, o melhor custo-benefício, com raciocínio ajustável (desligado para tarefas mecânicas: mais rápido e barato).
+- 🔁 **Automação sem gastar turnos:** tokens de script temporários + o cliente `ds.mjs` deixam laços inteiros (gerar → testar → corrigir) rodarem num script, com o Claude só no começo e no fim. É a maior economia em sessões longas.
 - 🖼️ **Imagens:** o DeepSeek lê prints, fotos e gráficos (JPEG, PNG, GIF, WebP). Vídeo vira uma sequência de quadros.
 - 🪙 **Feito para o Claude economizar:** arquivos enviados por link (sem o Claude reescrever conteúdo), reaproveitamento de resultados entre etapas e download direto dos resultados.
 - 📦 **Lotes:** a mesma tarefa em até 25 itens em paralelo.
@@ -79,6 +80,7 @@ Painel: `https://deepseek-mcp.SEU-SUBDOMINIO.workers.dev/painel#SUA_SENHA`
 | `deepseek_json` | Saída JSON validada |
 | `deepseek_wait` | Buscar resultados de tarefas longas e paginar textos grandes |
 | `deepseek_upload_url` | Link para o Claude enviar arquivos com `curl`, sem copiar conteúdo |
+| `deepseek_script_token` | Token temporário para scripts (cliente `ds.mjs`, servido em `/ds.mjs`) |
 | `deepseek_usage` | Consumo e estado do botão PARAR |
 
 Parâmetros comuns: `images` (ids enviados ou links), `files` e `use_results` (contexto sem copiar texto), `preset` (`code`, `extract`, `draft`, `translate`, `summarize`, `review`), `reasoning` (`off`, `low`, `high`, `max`), `deliver` (`inline` ou `link`), `job`/`step`. O modelo é sempre o `deepseek-flash` (V4.1-Flash). Detalhes em [docs/USO.md](docs/USO.md).
@@ -101,7 +103,8 @@ src/
   ledger-core.js  lógica de execução assíncrona e contabilidade
   deepseek.js     cliente de streaming e preços
   dashboard.js    painel web
-test/smoke.mjs    testes (npm test)
+tools/ds.mjs      cliente de linha de comando para scripts (também em /ds.mjs)
+test/             testes (npm test)
 docs/             guias para humanos
 AGENTS.md         guia técnico para IAs
 ```

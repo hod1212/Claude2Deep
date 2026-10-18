@@ -1,6 +1,6 @@
 {
   "name": "claude2deep",
-  "version": "6.0.0",
+  "version": "7.0.0",
   "description": "Servidor MCP remoto (Cloudflare Workers) que dá ao Claude ferramentas para delegar trabalho ao DeepSeek-V4.1-Flash, com painel de consumo, botão PARAR, envio de arquivos por link e suporte a imagens.",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node test/smoke.mjs"
+    "test": "node test/smoke.mjs && node test/ds-client.mjs"
   },
   "devDependencies": {
     "wrangler": "^4"

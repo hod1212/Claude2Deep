@@ -11,8 +11,12 @@
 import { DEFAULT_MAX_TOKENS, STOP_MESSAGE } from "./ledger-core.js";
 import { MODEL } from "./deepseek.js";
 import { DASHBOARD_HTML } from "./dashboard.js";
+// No Worker, tools/ds.mjs é importado como TEXTO (regra em wrangler.toml) e servido em /ds.mjs.
+// Fora do Worker (testes em Node) é um módulo comum, sem export default.
+import * as dsClientModule from "../tools/ds.mjs";
+const DS_CLIENT_SOURCE = dsClientModule.default;
 
-const SERVER_INFO = { name: "deepseek-agent", version: "6.0.0" };
+const SERVER_INFO = { name: "deepseek-agent", version: "7.0.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 // O cliente do Claude desiste de uma chamada de ferramenta após ~60 s. Por isso cada chamada
@@ -226,6 +230,22 @@ const TOOLS = [
     annotations: { readOnlyHint: false, openWorldHint: false },
   },
   {
+    name: "deepseek_script_token",
+    title: "DeepSeek: token para scripts",
+    description:
+      "Emite um token TEMPORÁRIO (padrão 12 h, máx. 24 h) para scripts chamarem o DeepSeek direto, sem " +
+      "passar por você a cada etapa. Use para automatizar laços (gerar → aplicar → testar → corrigir) " +
+      "com o cliente ds.mjs: cada volta do laço deixa de custar turnos seus, que reenviam todo o contexto. " +
+      "O token só aciona as ferramentas do DeepSeek (passa pelo painel e obedece ao PARAR), não emite " +
+      "outros tokens e expira sozinho. Só funciona onde você executa comandos (ex.: Claude Code).",
+    inputSchema: {
+      type: "object",
+      properties: { hours: { type: "number", minimum: 1, maximum: 24, description: "Validade em horas (padrão 12)." } },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, openWorldHint: false },
+  },
+  {
     name: "deepseek_usage",
     title: "DeepSeek: consumo",
     description:
@@ -257,6 +277,12 @@ function instructionsFor(origin) {
     "TAREFAS LONGAS: resposta '⏳ AINDA EM EXECUÇÃO ids=[..]' → chame deepseek_wait (ou deepseek_task " +
       "com task '__wait__ N' se deepseek_wait não existir); nunca refaça. Divida só por lógica/revisão, " +
       "com o mesmo `job` e `step` descritivo.",
+    "AUTOMAÇÃO (maior economia): cada turno seu reenvia todo o contexto, então laços mecânicos " +
+      "(chamar DeepSeek → aplicar → rodar testes → corrigir) devem rodar num SCRIPT, não em turnos. Com shell: " +
+      `chame deepseek_script_token, baixe o cliente com \`curl -so ds.mjs ${origin}/ds.mjs\`, rode ` +
+      `\`node ds.mjs login --url ${origin} --token <token>\` e use \`node ds.mjs task --task-file p.md ` +
+      "--files a.js --out r.md` (espera sozinho e imprime 1 linha) dentro do seu script de laço. " +
+      "`node ds.mjs` sem argumentos mostra a ajuda. Nunca coloque o token em arquivos versionados.",
     `GASTO: não há max_tokens; o usuário acompanha em ${origin}/painel e pode PARAR. Se receber ` +
       "INTERROMPIDO, pare e consulte o usuário.",
     "O DeepSeek não vê a conversa nem arquivos além do que você enviar/referenciar. Não envie dados " +
@@ -298,7 +324,15 @@ export default {
       return handleUpload(request, url, env);
     }
 
-    if (!authorizedMcp(url, request, env)) {
+    if (url.pathname === "/ds.mjs" && request.method === "GET") {
+      if (typeof DS_CLIENT_SOURCE !== "string") return new Response("Cliente indisponível neste build.", { status: 503 });
+      return new Response(DS_CLIENT_SOURCE, {
+        headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+
+    const access = await authorizedMcp(url, request, env); // "master" | "script" | null
+    if (!access) {
       return new Response("Not found", { status: 404 });
     }
 
@@ -319,7 +353,7 @@ export default {
     const messages = Array.isArray(body) ? body : [body];
     const responses = [];
     for (const msg of messages) {
-      const res = await handle(msg, env, url.origin);
+      const res = await handle(msg, env, url.origin, access);
       if (res) responses.push(res);
     }
 
@@ -344,18 +378,36 @@ function checkSecret(authHeader, env) {
   return safeEqual(token, secret) || safeEqual(auth, secret);
 }
 
-function authorizedMcp(url, request, env) {
+/** Devolve "master" (senha do conector), "script" (token temporário) ou null. */
+async function authorizedMcp(url, request, env) {
   const parts = url.pathname.split("/").filter(Boolean);
-  if (parts[0] !== "mcp") return false;
-  const ok = safeEqual(parts[1], secretOf(env)) || checkSecret(request.headers.get("Authorization"), env);
-  if (!ok) {
-    const auth = (request.headers.get("Authorization") || "").trim();
-    console.log(
-      `auth-fail ${request.method} ${url.pathname.slice(0, 5)} hasAuthHeader=${Boolean(auth)} ` +
-        `authLen=${auth.length} secretLen=${secretOf(env).length}`
-    );
-  }
-  return ok;
+  if (parts[0] !== "mcp") return null;
+  const header = request.headers.get("Authorization");
+  if (safeEqual(parts[1], secretOf(env)) || checkSecret(header, env)) return "master";
+  const bearer = (header || "").trim().replace(/^bearer\s*/i, "").trim();
+  if (await verifyScriptToken(env, bearer)) return "script";
+  const auth = (header || "").trim();
+  console.log(
+    `auth-fail ${request.method} ${url.pathname.slice(0, 5)} hasAuthHeader=${Boolean(auth)} ` +
+      `authLen=${auth.length} secretLen=${secretOf(env).length}`
+  );
+  return null;
+}
+
+// Tokens de script: "c2d_<expiraEmMs>.<assinatura>", emitidos por deepseek_script_token.
+// Valem só para as ferramentas MCP (não para o painel), expiram sozinhos, não emitem novos
+// tokens, e trocar o MCP_SECRET invalida todos.
+async function mintScriptToken(env, ttlMs) {
+  const exp = Date.now() + ttlMs;
+  return { token: `c2d_${exp}.${await sign(env, `st::${exp}`)}`, exp };
+}
+
+async function verifyScriptToken(env, token) {
+  const m = /^c2d_(\d+)\.([\w-]+)$/.exec(token || "");
+  if (!m || !secretOf(env)) return false;
+  const exp = Number(m[1]);
+  if (!(exp > Date.now())) return false;
+  return safeEqual(m[2], await sign(env, `st::${exp}`));
 }
 
 function safeEqual(a, b) {
@@ -523,7 +575,7 @@ async function handleDashboardApi(request, env) {
 
 // --- MCP ---
 
-async function handle(msg, env, origin) {
+async function handle(msg, env, origin, access = "master") {
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return msg && "id" in msg ? rpcError(msg.id, -32600, "Invalid Request") : null;
   }
@@ -547,7 +599,7 @@ async function handle(msg, env, origin) {
     case "tools/list":
       return rpcResult(id, { tools: TOOLS });
     case "tools/call":
-      return rpcResult(id, await callTool(params, env, origin));
+      return rpcResult(id, await callTool(params, env, origin, access));
     default:
       return rpcError(id, -32601, `Method not found: ${method}`);
   }
@@ -557,11 +609,16 @@ async function handle(msg, env, origin) {
 // task = "__wait__ 45" | "__wait__ 45,46 offset=60000" | "__upload_url__".
 const WAIT_VIA_TASK = /^\s*__wait__\s+([\d,\s]+?)(?:\s+offset=(\d+))?\s*$/;
 const UPLOAD_VIA_TASK = /^\s*__upload_url__\s*$/;
+const TOKEN_VIA_TASK = /^\s*__script_token__(?:\s+(\d+(?:\.\d+)?))?\s*$/; // "__script_token__ 12" (horas)
 
-async function callTool(params, env, origin) {
+async function callTool(params, env, origin, access = "master") {
   const args = params.arguments || {};
   const ctx = { env, origin };
   switch (params.name) {
+    case "deepseek_script_token":
+      // Token de script não emite outro token: a renovação passa sempre pelo Claude no conector.
+      if (access !== "master") return toolError("Tokens de script não podem emitir novos tokens. Peça um novo ao Claude.");
+      return runScriptToken(args, ctx);
     case "deepseek_usage":
       return runUsage(args, ctx);
     case "deepseek_wait":
@@ -578,6 +635,11 @@ async function callTool(params, env, origin) {
       return runWait({ ids, offset: w[2] ? Number(w[2]) : 0 }, ctx);
     }
     if (UPLOAD_VIA_TASK.test(args.task)) return runUploadUrl(ctx);
+    const tk = args.task.match(TOKEN_VIA_TASK);
+    if (tk) {
+      if (access !== "master") return toolError("Tokens de script não podem emitir novos tokens. Peça um novo ao Claude.");
+      return runScriptToken({ hours: tk[1] }, ctx);
+    }
   }
 
   if (!env.DEEPSEEK_API_KEY) return toolError("DEEPSEEK_API_KEY não configurada no servidor.");
@@ -701,6 +763,32 @@ async function runUploadUrl(ctx) {
       "Depois use `files: [\"f12\", ...]` (texto e imagens) ou `images` em qualquer ferramenta, ou `item_files` no deepseek_batch " +
         `(um item por arquivo). Até ${UPLOAD_MAX_FILES} arquivos por envio; expiram em 7 dias.`,
       "Vídeo não é aceito pelo DeepSeek: extraia quadros com ffmpeg e envie-os como imagens.",
+    ].join("\n")
+  );
+}
+
+async function runScriptToken(args, ctx) {
+  const hours = Math.min(24, Math.max(1, Number(args.hours) || 12));
+  const { token, exp } = await mintScriptToken(ctx.env, hours * 3600 * 1000);
+  const o = ctx.origin;
+  return toolText(
+    [
+      `Token de script (válido até ${new Date(exp).toISOString().slice(0, 16).replace("T", " ")} UTC):`,
+      token,
+      "",
+      "Configuração (uma vez por máquina/ambiente; a credencial fica em ~/.claude2deep.json, fora do projeto):",
+      `  curl -so ds.mjs ${o}/ds.mjs`,
+      `  node ds.mjs login --url ${o} --token ${token}`,
+      "",
+      "Uso típico dentro de um script de laço (cada comando espera o DeepSeek sozinho e imprime 1 linha):",
+      "  node ds.mjs task --task-file pedido.md --files src/a.js src/b.js --preset code --job X --step Y --out resposta.md",
+      "  node ds.mjs batch --task-file pedido.md --item-files src/*.js --out-dir saida/",
+      "  node ds.mjs task --task \"descreva\" --images tela.png --reasoning off --out desc.md",
+      "Códigos de saída: 0 ok · 1 erro · 2 PARAR acionado no painel · 3 token ausente/expirado.",
+      "Rode `node ds.mjs` sem argumentos para a ajuda completa.",
+      "",
+      "Regras: não grave o token em arquivos do projeto nem em commits; ao expirar, peça outro. O token " +
+        "aciona só as ferramentas do DeepSeek (registrado no painel, obedece ao PARAR) e não emite outros tokens.",
     ].join("\n")
   );
 }

@@ -88,10 +88,11 @@ let r = await (await req("/mcp/s3cret", { jsonrpc: "2.0", id: 1, method: "initia
 assert.equal(r.result.protocolVersion, "2025-06-18");
 assert.match(r.result.instructions, /https:\/\/x\.dev\/painel/);
 assert.match(r.result.instructions, /deepseek_upload_url/);
+assert.match(r.result.instructions, /AUTOMAÇÃO[\s\S]*deepseek_script_token[\s\S]*https:\/\/x\.dev\/ds\.mjs/);
 assert.equal((await req("/mcp/s3cret", { jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
 r = await (await req("/mcp/s3cret", { jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
 assert.deepEqual(r.result.tools.map((t) => t.name),
-  ["deepseek_task", "deepseek_batch", "deepseek_json", "deepseek_wait", "deepseek_upload_url", "deepseek_usage"]);
+  ["deepseek_task", "deepseek_batch", "deepseek_json", "deepseek_wait", "deepseek_upload_url", "deepseek_script_token", "deepseek_usage"]);
 assert.ok(!JSON.stringify(r.result.tools).includes('"model"'), "parâmetro model não deve ser exposto");
 assert.ok(!JSON.stringify(r.result.tools).includes('"max_tokens"'), "parâmetro max_tokens não deve ser exposto");
 
@@ -383,6 +384,37 @@ const bigId = Number(text(res).match(/deepseek_wait ids=\[(\d+)\] offset=60000/)
 res = await call("deepseek_wait", { ids: [bigId], offset: 60000 });
 assert.match(text(res), /^b{30000}\n\n\[Trecho: caracteres 60000–90000 de 90000\.\]/);
 delete env.TEST_WAIT_MS;
+
+// --- tokens de script ---
+res = await call("deepseek_script_token", { hours: 2 });
+assert.equal(res.isError, false, text(res));
+const stoken = text(res).match(/(c2d_\d+\.[\w-]+)/)[1];
+assert.match(text(res), /curl -so ds\.mjs https:\/\/x\.dev\/ds\.mjs/);
+const exp = Number(stoken.match(/^c2d_(\d+)/)[1]);
+assert.ok(exp > Date.now() + 1.9 * 3600e3 && exp < Date.now() + 2.1 * 3600e3, "validade de 2 h");
+const asScript = (body) => req("/mcp", body, { Authorization: "Bearer " + stoken });
+reply = () => "via script";
+let sr = await (await asScript({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "deepseek_task", arguments: { task: "x" } } })).json();
+assert.match(sr.result.content[0].text, /^via script/);
+sr = await (await asScript({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "deepseek_script_token", arguments: {} } })).json();
+assert.equal(sr.result.isError, true, "token de script não emite outro token");
+assert.equal((await req("/painel/api", { action: "summary" }, { Authorization: "Bearer " + stoken })).status, 401, "token de script não abre o painel");
+assert.equal((await asScript({ jsonrpc: "2.0", id: 3, method: "ping" })).status, 200);
+const forged = stoken.replace(/\.[\w-]+$/, ".AAAAAAAAAAAAAAAAAAAAAAAA");
+assert.equal((await req("/mcp", { jsonrpc: "2.0", id: 4, method: "ping" }, { Authorization: "Bearer " + forged })).status, 404);
+const extended = stoken.replace(/^c2d_\d+/, "c2d_" + (exp + 3600e3));
+assert.equal((await req("/mcp", { jsonrpc: "2.0", id: 5, method: "ping" }, { Authorization: "Bearer " + extended })).status, 404, "não dá para estender a validade");
+// atalho para lista de ferramentas antiga
+res = await call("deepseek_task", { task: "__script_token__ 3" });
+assert.match(text(res), /c2d_\d+\./);
+assert.equal(calls.length, 0);
+sr = await (await asScript({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "deepseek_task", arguments: { task: "__script_token__" } } })).json();
+assert.equal(sr.result.isError, true, "atalho também bloqueado para token de script");
+// PARAR vale para scripts
+await panel("stop");
+sr = await (await asScript({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "deepseek_task", arguments: { task: "x" } } })).json();
+assert.match(sr.result.content[0].text, /INTERROMPIDO/);
+await panel("resume");
 
 // --- reset ---
 p = await panel("reset");

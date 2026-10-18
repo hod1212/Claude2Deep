@@ -12,7 +12,7 @@ Os comandos são digitados no **terminal** (PowerShell no Windows, Terminal no M
 
 - Durante a instalação: [1](#1-o-endereço-workersdev-não-abre-depois-de-publicar) · [2](#2-erro-no-powershell-a-execução-de-scripts-foi-desabilitada-neste-sistema) · [3](#3-node-npm-ou-git-não-é-reconhecido-como-comando)
 - Ao conectar no Claude: [4](#4-não-foi-possível-alcançar-deepseek-agent-ao-clicar-em-vincular) · [5](#5-404-ou-não-foi-possível-verificar-o-servidor-ao-adicionar-o-conector)
-- Durante o uso: [6](#6-o-claude-só-mostra-a-ferramenta-deepseek_task-lista-antiga) · [7](#7-resposta--ainda-em-execução--idsn) · [8](#8-resposta--interrompido-pelo-usuário) · [9](#9-erro-401-chave-inválida-ou-erro-de-saldo) · [9b](#9b-link-inválido-ou-expirado-ou-url-de-upload-inválida-ou-expirada) · [9c](#9c-é-um-vídeo-ou-heicavif-formato-que-o-deepseek-não-aceita) · [9d](#9d-logo-depois-de-atualizar-algo-funciona-pela-metade) · [10](#10-ver-os-registros-do-servidor-ao-vivo-avançado)
+- Durante o uso: [6](#6-o-claude-só-mostra-a-ferramenta-deepseek_task-lista-antiga) · [7](#7-resposta--ainda-em-execução--idsn) · [8](#8-resposta--interrompido-pelo-usuário) · [9](#9-erro-401-chave-inválida-ou-erro-de-saldo) · [9b](#9b-link-inválido-ou-expirado-ou-url-de-upload-inválida-ou-expirada) · [9c](#9c-é-um-vídeo-ou-heicavif-formato-que-o-deepseek-não-aceita) · [9d](#9d-logo-depois-de-atualizar-algo-funciona-pela-metade) · [9e](#9e-script-com-dsmjs-termina-com-código-3-sem-credencial-ou-token-expirado) · [10](#10-ver-os-registros-do-servidor-ao-vivo-avançado)
 - Painel: [11](#11-painel-diz-senha-incorreta) · [12](#12-status-perdida-no-painel)
 
 ---
@@ -188,6 +188,14 @@ Ou seja: sempre `npm.cmd` no lugar de `npm` e `npx.cmd` no lugar de `npx`.
 **Por que acontece:** o Cloudflare troca a parte principal do servidor na hora, mas o "livro-caixa" (Durable Object) pode levar alguns minutos para reiniciar com o código novo.
 
 **Como resolver:** espere 2 a 5 minutos e tente de novo.
+
+### 9e. Script com ds.mjs termina com código 3 ("sem credencial" ou "token expirado")
+
+**Sintoma:** um script que usa o `ds.mjs` para e diz *"sem credencial"*, *"token de script expirado"* ou *"servidor recusou o token"*.
+
+**Por que acontece:** os tokens de script valem no máximo 24 h, e todos deixam de valer quando a senha do servidor é trocada.
+
+**Como resolver:** peça ao Claude um token novo (*"gere um token de script novo e faça o login do ds.mjs"*). Ele roda o `login` de novo e o script volta a funcionar.
 
 ### 10. Ver os registros do servidor ao vivo (avançado)
 

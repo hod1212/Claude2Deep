@@ -224,8 +224,9 @@ async function cmdTask(a) {
   const done = await finish(creds, [id]);
   if (!done.links[id]) die(done.errors[id] || `sem resultado para o id ${id}`);
   const text = await download(done.links[id]);
-  const finishReason = done.summary[id]?.finish;
-  const warn = finishReason === "length" ? " · ⚠ CORTADA pelo limite do modelo" : "";
+  // Resposta incompleta: limite do modelo, filtro, falta de recursos no DeepSeek ou stream interrompido.
+  const sum = done.summary[id] || {};
+  const warn = (sum.cut ?? sum.finish === "length") ? ` · ⚠ CORTADA (fim=${sum.finish ?? "sem sinal de fim"})` : "";
   const out = a.one("out");
   if (a.has("json")) {
     // Saída estável para scripts: uma linha JSON (o texto vai para --out ou fica no campo "text").

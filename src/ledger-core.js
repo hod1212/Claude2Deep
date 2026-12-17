@@ -6,6 +6,11 @@ import { streamChat, costOf, priceFor } from "./deepseek.js";
 export const DEFAULT_MAX_TOKENS = 384000; // máximo de saída do deepseek-flash
 const FALLBACK_MAX_TOKENS = 32768; // se o modelo recusar o máximo
 const PROGRESS_WRITE_MS = 1000;
+// Falhas transitórias do DeepSeek (limite de concorrência, sobrecarga, gateway) e quedas de rede
+// antes de qualquer texto: nova tentativa com espera crescente (2 s, 6 s), até MAX_ATTEMPTS.
+const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_ATTEMPTS = 3;
+const RETRY_BASE_MS = 2000;
 
 export const STOP_MESSAGE =
   "⛔ INTERROMPIDO PELO USUÁRIO no painel de consumo do DeepSeek. Não tente de novo nem contorne " +
@@ -31,6 +36,10 @@ export class LedgerCore {
     this.fetchFn = fetchFn;
     this.active = new Map(); // id -> AbortController
     this.pending = new Map(); // id -> Promise da execução
+    // Agregados do painel ficam em memória e só são recalculados quando uma chamada começa ou
+    // termina (version muda) ou quando o prazo vence: o painel consulta a cada poucos segundos.
+    this.version = 0;
+    this.memo = new Map(); // chave -> { version, at, value }
     sql.exec(`CREATE TABLE IF NOT EXISTS calls (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       job TEXT, step TEXT, tool TEXT, model TEXT, status TEXT,
@@ -54,12 +63,41 @@ export class LedgerCore {
       } catch {}
     }
     sql.exec(`CREATE TABLE IF NOT EXISTS file_chunks (file_id INTEGER, seq INTEGER, data TEXT, PRIMARY KEY (file_id, seq))`);
+    // Índices: sem eles, cada consulta do painel e cada total de job varre a tabela inteira
+    // (no plano gratuito do Cloudflare, as linhas lidas por dia são limitadas).
+    sql.exec(`CREATE INDEX IF NOT EXISTS calls_started ON calls (started)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS calls_ended ON calls (ended)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS calls_job ON calls (job)`);
+    sql.exec(`CREATE INDEX IF NOT EXISTS calls_running ON calls (status) WHERE status = 'rodando'`);
     // Chamadas que ficaram "rodando" de uma instância anterior não vão terminar.
     sql.exec(`UPDATE calls SET status = 'perdida', ended = ? WHERE status = 'rodando'`, Date.now());
   }
 
   rows(query, ...params) {
     return this.sql.exec(query, ...params).toArray();
+  }
+
+  /** Valor em memória enquanto nenhuma chamada começar/terminar e o prazo não vencer. */
+  cached(key, ttlMs, compute) {
+    const m = this.memo.get(key);
+    const now = Date.now();
+    if (m && m.version === this.version && now - m.at < ttlMs) return m.value;
+    const value = compute();
+    this.memo.set(key, { version: this.version, at: now, value });
+    return value;
+  }
+
+  /** Espera `ms`, ou menos se a chamada for abortada (PARAR). */
+  pause(ms, signal) {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener("abort", done, { once: true });
+    });
   }
 
   isStopped() {
@@ -80,6 +118,7 @@ export class LedgerCore {
     this.sql.exec(`DELETE FROM calls`);
     this.sql.exec(`DELETE FROM files`);
     this.sql.exec(`DELETE FROM file_chunks`);
+    this.version++;
     return { ok: true };
   }
 
@@ -164,6 +203,7 @@ export class LedgerCore {
        VALUES (?, ?, ?, ?, ?, ?, 'rodando', ?) RETURNING id`,
       job, meta.step || "", meta.tool || "", meta.kind || "", meta.deliver || "inline", payload.model, Date.now()
     )[0].id;
+    this.version++;
     const ctrl = new AbortController();
     this.active.set(id, ctrl);
     const p = this.execute(id, payload, job, ctrl).finally(() => {
@@ -204,6 +244,7 @@ export class LedgerCore {
     if (c.status === "rodando" && !this.pending.has(id)) {
       // A instância que rodava esta chamada foi reiniciada: ela não vai terminar.
       this.sql.exec(`UPDATE calls SET status = 'perdida', ended = ? WHERE id = ?`, Date.now(), id);
+      this.version++;
       c.status = "perdida";
     }
     const base = {
@@ -228,6 +269,7 @@ export class LedgerCore {
           ok: true,
           text: c.result || "",
           finish: c.finish,
+          cut: c.status === "cortada", // incompleta: limite, filtro, falta de recursos ou stream interrompido
           usage: { prompt_tokens: c.in_tok, completion_tokens: c.out_tok },
           cost: c.cost,
         };
@@ -267,17 +309,39 @@ export class LedgerCore {
         onProgress,
       });
 
+    // Uma chamada com novas tentativas para falhas transitórias. Erro de rede só é repetido se
+    // nenhum texto chegou (repetir depois disso pagaria duas vezes pela mesma saída).
+    const retryBase = this.env.RETRY_BASE_MS != null ? Number(this.env.RETRY_BASE_MS) : RETRY_BASE_MS;
+    const attempt = async (p) => {
+      for (let n = 1; ; n++) {
+        let res, err;
+        try {
+          res = await call(p);
+        } catch (e) {
+          err = e;
+        }
+        const transient = err ? !acc.text : !res.ok && RETRY_STATUS.has(res.status);
+        if (!transient || ctrl.signal.aborted || n >= MAX_ATTEMPTS) {
+          if (err) throw err;
+          if (transient && n > 1) res.error += ` (após ${n} tentativas)`;
+          return res;
+        }
+        await this.pause(retryBase * 3 ** (n - 1), ctrl.signal);
+        if (ctrl.signal.aborted) throw new Error("aborted"); // PARAR durante a espera
+      }
+    };
+
     let r;
     try {
-      r = await call(payload);
+      r = await attempt(payload);
       // Parâmetros de raciocínio recusados pela API: tenta de novo sem eles (modo padrão do modelo).
       if (!r.ok && r.status === 400 && /thinking|reasoning/i.test(r.error) && (payload.thinking || payload.reasoning_effort)) {
         const { thinking, reasoning_effort, ...rest } = payload;
         payload = rest;
-        r = await call(payload);
+        r = await attempt(payload);
       }
       if (!r.ok && r.status === 400 && /max_tokens/i.test(r.error) && payload.max_tokens > FALLBACK_MAX_TOKENS) {
-        r = await call({ ...payload, max_tokens: FALLBACK_MAX_TOKENS });
+        r = await attempt({ ...payload, max_tokens: FALLBACK_MAX_TOKENS });
       }
     } catch (err) {
       const stopped = ctrl.signal.aborted;
@@ -288,6 +352,7 @@ export class LedgerCore {
         stopped ? "interrompida" : "erro", Date.now(), est, cost,
         stopped ? null : `Falha ao chamar o DeepSeek: ${err?.message || err}`, clip(acc.text), id
       );
+      this.version++;
       return;
     }
 
@@ -296,17 +361,23 @@ export class LedgerCore {
         `UPDATE calls SET status = 'erro', ended = ?, live_tok = 0, error = ?, http_status = ? WHERE id = ?`,
         Date.now(), r.error, r.status ?? null, id
       );
+      this.version++;
       return;
     }
 
     const u = r.usage;
+    // Só "stop" é uma resposta completa. "length" (limite do modelo), "content_filter",
+    // "insufficient_system_resource" (DeepSeek sem recursos) e um stream que termina sem sinal de
+    // fim ficam como "cortada": o texto é entregue, mas com aviso.
+    const complete = r.finish === "stop";
     this.sql.exec(
       `UPDATE calls SET status = ?, ended = ?, model = ?, in_tok = ?, cache_tok = ?, out_tok = ?, live_tok = 0,
               cost = ?, finish = ?, result = ? WHERE id = ?`,
-      r.finish === "length" ? "cortada" : "ok", Date.now(), r.model,
+      complete ? "ok" : "cortada", Date.now(), r.model,
       u.prompt_tokens || 0, u.prompt_cache_hit_tokens || 0, u.completion_tokens || 0,
       costOf(r.model, u), r.finish ?? null, clip(r.text), id
     );
+    this.version++;
   }
 
   jobTotals(job) {
@@ -320,35 +391,43 @@ export class LedgerCore {
 
   summary() {
     const now = Date.now();
+    const SUMS = `COUNT(*) AS calls, COALESCE(SUM(in_tok), 0) AS in_tok, COALESCE(SUM(out_tok), 0) AS out_tok,
+                  COALESCE(SUM(cost), 0) AS cost`;
     const totals = (since) =>
-      this.rows(
-        `SELECT COUNT(*) AS calls, COALESCE(SUM(in_tok), 0) AS in_tok, COALESCE(SUM(out_tok), 0) AS out_tok,
-                COALESCE(SUM(cost), 0) AS cost FROM calls WHERE started >= ?`,
-        since
-      )[0];
+      since ? this.rows(`SELECT ${SUMS} FROM calls WHERE started >= ?`, since)[0] : this.rows(`SELECT ${SUMS} FROM calls`)[0];
 
     const active = this.rows(
       `SELECT id, job, step, tool, model, started, live_tok FROM calls WHERE status = 'rodando' ORDER BY id`
     ).map((c) => ({ ...c, live_cost: (c.live_tok * priceFor(c.model).out) / 1e6 }));
 
-    const jobs = this.rows(
-      `SELECT job, COUNT(*) AS calls, SUM(in_tok) AS in_tok, SUM(out_tok + live_tok) AS out_tok,
-              SUM(cost) AS cost, MIN(started) AS first, MAX(COALESCE(ended, started)) AS last,
-              SUM(status = 'rodando') AS running
-       FROM calls GROUP BY job ORDER BY last DESC LIMIT 20`
+    // Totais por job das chamadas encerradas (em cache); o que está rodando é somado a partir de `active`.
+    const settled = this.cached("jobs", Infinity, () =>
+      this.rows(
+        `SELECT job, COUNT(*) AS calls, SUM(in_tok) AS in_tok, SUM(out_tok) AS out_tok,
+                SUM(cost) AS cost, MIN(started) AS first, MAX(COALESCE(ended, started)) AS last
+         FROM calls GROUP BY job ORDER BY last DESC LIMIT 20`
+      )
     );
+    const jobs = settled.map((j) => {
+      const mine = active.filter((c) => c.job === j.job);
+      return { ...j, out_tok: j.out_tok + mine.reduce((sum, c) => sum + c.live_tok, 0), running: mine.length };
+    });
 
-    const recent = this.rows(
-      `SELECT id, job, step, tool, model, status, started, ended, in_tok, out_tok, live_tok, cost, error
-       FROM calls ORDER BY id DESC LIMIT 40`
-    );
+    const recentQuery = () =>
+      this.rows(
+        `SELECT id, job, step, tool, model, status, started, ended, in_tok, out_tok, live_tok, cost, error
+         FROM calls ORDER BY id DESC LIMIT 40`
+      );
+    const recent = active.length ? recentQuery() : this.cached("recent", Infinity, recentQuery);
 
     // Tokens por minuto nos últimos 60 minutos (pelo horário de término).
     const since = now - 60 * 60000;
-    const perMin = this.rows(
-      `SELECT CAST(ended / 60000 AS INTEGER) AS m, SUM(in_tok + out_tok) AS tok, SUM(cost) AS cost
-       FROM calls WHERE ended >= ? GROUP BY m`,
-      since
+    const perMin = this.cached("perMin", 15000, () =>
+      this.rows(
+        `SELECT CAST(ended / 60000 AS INTEGER) AS m, SUM(in_tok + out_tok) AS tok, SUM(cost) AS cost
+         FROM calls WHERE ended >= ? GROUP BY m`,
+        since
+      )
     );
     const byMin = new Map(perMin.map((r) => [r.m, r]));
     const nowMin = Math.floor(now / 60000);
@@ -363,9 +442,9 @@ export class LedgerCore {
     return {
       now,
       stopped: this.isStopped(),
-      total: totals(0),
-      day: totals(now - 24 * 3600000),
-      hour: totals(since),
+      total: this.cached("total", Infinity, () => totals(0)),
+      day: this.cached("day", 60000, () => totals(now - 24 * 3600000)),
+      hour: this.cached("hour", 15000, () => totals(since)),
       active,
       jobs,
       recent,

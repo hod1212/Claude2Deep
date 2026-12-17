@@ -118,7 +118,7 @@ footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
   </div>
 
   <footer>
-    Atualiza a cada 2 s. Custos estimados pelo preço de pico do DeepSeek (fora do pico ≈ metade); o valor oficial está em platform.deepseek.com.
+    Atualiza a cada 2 s durante execuções e a cada 15 s em repouso (pausa com a aba oculta). Custos estimados pelo preço de pico do DeepSeek (fora do pico ≈ metade); o valor oficial está em platform.deepseek.com.
     · <button id="resetBtn" style="padding:4px 10px;font-size:12px">Zerar histórico</button>
   </footer>
 </main>
@@ -196,15 +196,28 @@ footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
       : '<tr><td colspan="7" class="empty">Sem registros.</td></tr>';
   }
 
-  let timer;
+  // Cada consulta acorda o servidor e conta nas cotas do Cloudflare: 2 s só enquanto há chamadas
+  // rodando, 15 s em repouso, e nenhuma consulta com a aba oculta.
+  const FAST_MS = 2000, IDLE_MS = 15000;
+  let timer, running = 0;
+  function schedule() {
+    clearTimeout(timer);
+    if (document.hidden || $("app").hidden) return;
+    timer = setTimeout(tick, running ? FAST_MS : IDLE_MS);
+  }
   async function tick(action) {
+    clearTimeout(timer);
     try {
-      render(await api(action || "summary"));
+      const s = await api(typeof action === "string" ? action : "summary");
+      running = s.active.length;
+      render(s);
     } catch (e) {
-      if (e.auth) { clearInterval(timer); try { sessionStorage.removeItem("ds-secret"); } catch {} showLogin(e.message); return; }
+      if (e.auth) { try { sessionStorage.removeItem("ds-secret"); } catch {} showLogin(e.message); return; }
       $("err").textContent = "Falha ao atualizar: " + e.message;
     }
+    schedule();
   }
+  document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(timer); else if (!$("app").hidden) tick(); });
 
   $("stopBtn").addEventListener("click", () => tick("stop"));
   $("resumeBtn").addEventListener("click", () => tick("resume"));
@@ -215,7 +228,7 @@ footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
     try { await api("summary"); } catch (e) { return showLogin(e.auth ? e.message : "Erro: " + e.message); }
     try { sessionStorage.setItem("ds-secret", secret); } catch {}
     $("login").hidden = true; $("app").hidden = false;
-    clearInterval(timer); tick(); timer = setInterval(tick, 2000);
+    tick();
   }
   start();
 })();

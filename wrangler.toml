@@ -6,6 +6,9 @@ preview_urls = false
 
 [vars]
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+# Espera máxima por chamada quando a resposta vai em stream (ms; padrão 180000, teto 230000).
+# Se o seu cliente abortar chamadas longas, volte à espera curta:
+# WAIT_MS = "40000"
 
 # Livro-caixa de consumo + botão PARAR (instância única, SQLite).
 [[durable_objects.bindings]]

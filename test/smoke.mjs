@@ -7,9 +7,10 @@ import { costOf } from "../src/deepseek.js";
 // --- infraestrutura de teste ---
 
 // Adaptador node:sqlite -> interface de ctx.storage.sql (executa na hora, como no Cloudflare).
+let sqlCount = 0; // consultas executadas (para conferir o cache do painel)
 function fakeSql() {
   const db = new DatabaseSync(":memory:");
-  return { exec: (q, ...p) => { const rows = db.prepare(q).all(...p); return { toArray: () => rows }; } };
+  return { exec: (q, ...p) => { sqlCount++; const rows = db.prepare(q).all(...p); return { toArray: () => rows }; } };
 }
 
 // DeepSeek falso em SSE. `reply(body, n)` devolve string, Response ou { delayMs, count? } (stream lento).
@@ -48,7 +49,8 @@ async function fakeFetch(url, init) {
   return new Response(stream, { status: 200 });
 }
 
-const env = { MCP_SECRET: "s3cret", DEEPSEEK_API_KEY: "sk-test" };
+// RETRY_BASE_MS curto: as novas tentativas (429/5xx/rede) não atrasam os testes.
+const env = { MCP_SECRET: "s3cret", DEEPSEEK_API_KEY: "sk-test", RETRY_BASE_MS: "1" };
 const core = new LedgerCore(fakeSql(), env, fakeFetch);
 env.LEDGER = { idFromName: () => "global", get: () => core };
 
@@ -89,6 +91,16 @@ assert.equal(r.result.protocolVersion, "2025-06-18");
 assert.match(r.result.instructions, /https:\/\/x\.dev\/painel/);
 assert.match(r.result.instructions, /deepseek_upload_url/);
 assert.match(r.result.instructions, /AUTOMAÇÃO[\s\S]*deepseek_script_token[\s\S]*https:\/\/x\.dev\/ds\.mjs/);
+// Os clientes cortam instruções longas (~2.048 caracteres): cabem mesmo com um endereço comprido,
+// e as regras de segurança vêm no começo.
+{
+  const long = await (await worker.fetch(new Request("https://deepseek-mcp.um-subdominio-bem-comprido-de-teste.workers.dev/mcp/s3cret", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }) }), env)).json();
+  const ins = long.result.instructions;
+  assert.ok(ins.length <= 2000, `instruções com ${ins.length} caracteres (máximo 2000)`);
+  assert.ok(ins.indexOf("INTERROMPIDO") < 400 && ins.indexOf("dados pessoais") < 400 && ins.indexOf("revise sempre") < 400);
+}
 assert.equal((await req("/mcp/s3cret", { jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
 r = await (await req("/mcp/s3cret", { jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
 assert.deepEqual(r.result.tools.map((t) => t.name),
@@ -327,7 +339,8 @@ reply = (body) => {
   return `resultado ${item}`;
 };
 res = await call("deepseek_batch", { task: "traduza", items: ["a", "b", "c"], shared_context: "glossário", job: "lote" });
-assert.equal(calls.length, 3);
+assert.equal(calls.length, 5, "o item 2 (erro 500) é tentado 3 vezes");
+assert.match(text(res), /respondeu 500[\s\S]*após 3 tentativas/);
 assert.match(calls[0].body.messages[1].content, /^## Tarefa\ntraduza\n\n## Contexto comum\nglossário\n\n## Item 1 de 3\na$/);
 let t = text(res);
 assert.match(t, /=== item 1 \(1\/3\) · id \d+ · raw: [^ ]+ ===\nresultado 1[\s\S]*=== item 2 \(2\/3\) · id \d+: ERRO ===[\s\S]*=== item 3 \(3\/3\) · id \d+ · raw: [^ ]+ ===\nresultado 3/);
@@ -377,13 +390,113 @@ res = await call("deepseek_wait", { ids: [pendId] });
 assert.match(text(res), /^x{30}/);
 
 // paginação
-reply = () => "a".repeat(60000) + "b".repeat(30000);
+reply = () => "a".repeat(40000) + "b".repeat(30000);
 res = await call("deepseek_task", { task: "enorme" });
-assert.match(text(res), /caracteres 0–60000 de 90000/);
-const bigId = Number(text(res).match(/deepseek_wait ids=\[(\d+)\] offset=60000/)[1]);
-res = await call("deepseek_wait", { ids: [bigId], offset: 60000 });
-assert.match(text(res), /^b{30000}\n\n\[Trecho: caracteres 60000–90000 de 90000\.\]/);
+assert.match(text(res), /caracteres 0–40000 de 70000/);
+assert.ok(text(res).length < 50000, "resposta abaixo do limite de 50.000 caracteres do Claude Code");
+const bigId = Number(text(res).match(/deepseek_wait ids=\[(\d+)\] offset=40000/)[1]);
+res = await call("deepseek_wait", { ids: [bigId], offset: 40000 });
+assert.match(text(res), /^b{30000}\n\n\[Trecho: caracteres 40000–70000 de 70000\.\]/);
+// lote grande: o total (25 itens de 5.000 caracteres) também fica abaixo do limite
+reply = () => "z".repeat(5000);
+res = await call("deepseek_batch", { task: "t", items: Array(25).fill("i") });
+assert.ok(text(res).length < 50000, `lote devolveu ${text(res).length} caracteres`);
+assert.match(text(res), /ok=25/);
+// JSON grande demais: só o link, sem cortar o JSON no meio
+reply = () => JSON.stringify({ blob: "j".repeat(60000) });
+res = await call("deepseek_json", { task: "x", schema: "{}" });
+assert.match(text(res), /grande demais[\s\S]*curl -s -o ARQUIVO "https:\/\/x\.dev\/r\//);
+assert.ok(text(res).length < 2000);
 delete env.TEST_WAIT_MS;
+
+// --- novas tentativas em falhas transitórias ---
+reply = (b, n) => (n === 1 ? new Response("ocupado", { status: 503 }) : "depois do 503");
+res = await call("deepseek_task", { task: "x" });
+assert.equal(calls.length, 2);
+assert.match(text(res), /^depois do 503/);
+reply = () => new Response("limite", { status: 429 });
+res = await call("deepseek_task", { task: "x" });
+assert.equal(calls.length, 3);
+assert.equal(res.isError, true);
+assert.match(text(res), /429[\s\S]*após 3 tentativas/);
+reply = (b, n) => { if (n === 1) throw new TypeError("fetch failed"); return "depois da queda"; };
+res = await call("deepseek_task", { task: "x" });
+assert.equal(calls.length, 2, "queda de rede antes de qualquer texto é repetida");
+assert.match(text(res), /^depois da queda/);
+// PARAR durante a espera entre tentativas encerra a chamada na hora
+env.RETRY_BASE_MS = "60000";
+reply = () => new Response("ocupado", { status: 503 });
+const retrying = call("deepseek_task", { task: "x" });
+await new Promise((r) => setTimeout(r, 100));
+await panel("stop");
+res = await retrying;
+assert.match(text(res), /INTERROMPIDO PELO USUÁRIO/);
+await panel("resume");
+env.RETRY_BASE_MS = "1";
+
+// --- resposta incompleta não passa como "ok" ---
+const endsWith = (finish) => (body) => new Response(sse([
+  { model: body.model, choices: [{ delta: { content: "parcial" } }] },
+  ...(finish ? [{ model: body.model, choices: [{ delta: {}, finish_reason: finish }] }] : []),
+  { model: body.model, choices: [], usage: { prompt_tokens: 2, completion_tokens: 3 } },
+]), { status: 200 });
+reply = endsWith("insufficient_system_resource");
+res = await call("deepseek_task", { task: "x" });
+assert.match(text(res), /^parcial\n⚠ Resposta CORTADA por falta de recursos no DeepSeek/);
+assert.equal((await panel("summary")).body.recent[0].status, "cortada");
+reply = endsWith("length");
+assert.match(text(await call("deepseek_task", { task: "x" })), /CORTADA pelo limite do modelo/);
+reply = endsWith(null); // stream acabou sem finish_reason
+assert.match(text(await call("deepseek_task", { task: "x" })), /CORTADA antes do fim/);
+reply = endsWith("stop");
+assert.ok(!text(await call("deepseek_task", { task: "x" })).includes("CORTADA"));
+
+// --- resposta em stream (SSE) com espera longa ---
+const sseCall = async (name, args, meta) => {
+  const resp = await worker.fetch(new Request("https://x.dev/mcp/s3cret", {
+    method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } }) }), env);
+  const body = await resp.text();
+  const events = [...body.matchAll(/^event: message\ndata: (.*)$/gm)].map((m) => JSON.parse(m[1]));
+  return { type: resp.headers.get("Content-Type"), body, events };
+};
+env.WAIT_MS = "1000"; // espera do modo stream (padrão 180 s)
+env.TEST_KEEPALIVE_MS = "200";
+reply = () => ({ delayMs: 50, count: 50 }); // ~2,5 s
+let ev = await sseCall("deepseek_task", { task: "longa em stream" }, { progressToken: "p1" });
+assert.match(ev.type, /^text\/event-stream/);
+assert.ok(ev.body.startsWith(": stream\n\n"), "a resposta começa na hora");
+const progress = ev.events.filter((e) => e.method === "notifications/progress");
+assert.ok(progress.length >= 2, "progresso periódico mantém a conexão viva");
+assert.equal(progress[0].params.progressToken, "p1");
+assert.ok(progress.at(-1).params.progress >= progress[0].params.progress);
+assert.equal(ev.events.at(-1).id, 21);
+assert.match(ev.events.at(-1).result.content[0].text, /AINDA EM EXECUÇÃO/, "WAIT_MS define a espera do stream");
+const streamId = Number(ev.events.at(-1).result.content[0].text.match(/ids=\[(\d+)\]/)[1]);
+env.TEST_WAIT_MS = "5000";
+ev = await sseCall("deepseek_wait", { ids: [streamId] });
+assert.match(ev.body, /: keep-alive\n\n/, "sem progressToken, comentário SSE");
+assert.equal(ev.events.length, 1);
+assert.match(ev.events[0].result.content[0].text, /^x{50}/);
+ev = await sseCall("deepseek_usage", {});
+assert.match(ev.type, /^application\/json/, "ferramentas que não esperam continuam em JSON");
+delete env.WAIT_MS; delete env.TEST_KEEPALIVE_MS; delete env.TEST_WAIT_MS;
+
+// --- painel: índices e agregados em cache ---
+assert.equal(core.rows(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'calls_%'`).length, 4);
+assert.match(JSON.stringify(core.rows(`EXPLAIN QUERY PLAN SELECT id FROM calls WHERE status = 'rodando'`)), /calls_running/);
+assert.match(JSON.stringify(core.rows(`EXPLAIN QUERY PLAN SELECT COUNT(*) FROM calls WHERE job = 'j1'`)), /calls_job/);
+p = await panel("summary");
+const callsBefore = p.body.total.calls;
+let sqlBefore = sqlCount;
+await panel("summary");
+assert.equal(sqlCount - sqlBefore, 2, "painel em repouso: só PARAR e chamadas ativas vão ao banco");
+reply = () => "invalida o cache";
+await call("deepseek_task", { task: "x", job: "cache" });
+p = await panel("summary");
+assert.equal(p.body.total.calls, callsBefore + 1, "chamada nova invalida o cache");
+assert.equal(p.body.jobs.find((j) => j.job === "cache").calls, 1);
+assert.equal(p.body.recent[0].job, "cache");
 
 // --- tokens de script ---
 res = await call("deepseek_script_token", { hours: 2 });

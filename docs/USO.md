@@ -54,7 +54,7 @@ A resposta traz um rodapé técnico como este:
 | Campo | Significado |
 |---|---|
 | `id` | Número da chamada (aparece também no painel) |
-| `fim` | `stop` = terminou normalmente; `length` = foi cortada pelo limite do modelo |
+| `fim` | `stop` = terminou normalmente; qualquer outro valor = resposta incompleta, e o texto vem com o aviso `⚠ Resposta CORTADA` e o motivo (`length` = limite do modelo; `insufficient_system_resource` = DeepSeek sem recursos; `content_filter` = filtro de conteúdo) |
 | `in` / `out` | Tokens de entrada (o que foi enviado) e de saída (o que foi gerado, incluindo o raciocínio) |
 | `≈US$` | Custo estimado da chamada |
 | `2s` | Quanto o DeepSeek levou |
@@ -206,18 +206,20 @@ Exemplos de pedido:
 
 Não há limite de tamanho para a resposta: cada chamada pode usar até o máximo do modelo (**384 mil tokens** no flash). Tarefas grandes podem levar minutos.
 
-O Claude desiste de esperar uma ferramenta depois de cerca de 60 segundos. Por isso o Claude2Deep funciona assim:
+O Claude não espera uma ferramenta para sempre (o limite documentado é de 4 minutos por chamada no claude.ai e nos apps). Por isso o Claude2Deep funciona assim:
 
-1. Cada chamada espera **até 40 segundos**.
+1. Cada chamada espera **até 3 minutos**.<!-- JSON simples (ex.: ds.mjs): 40 s -->
 2. Se o DeepSeek terminar antes, o resultado vem direto.
 3. Se não terminar, a resposta é **"⏳ AINDA EM EXECUÇÃO ... ids=[N]"**. A tarefa **continua rodando no servidor**; nada se perde.
-4. O Claude busca o resultado com o `deepseek_wait`, 40 segundos por vez, até concluir.
+4. O Claude busca o resultado com o `deepseek_wait`, até concluir.
+
+Esperar mais por chamada economiza tokens do Claude: cada nova espera é um turno em que ele relê a conversa inteira. Se alguma chamada longa passar a falhar por tempo no seu aplicativo, volte à espera curta: no `wrangler.toml`, em `[vars]`, acrescente `WAIT_MS = "40000"` e publique de novo.
 
 **Você não precisa fazer nada.** Só não peça para refazer a tarefa: isso gastaria em dobro.
 
 Se o Claude disser que a ferramenta `deepseek_wait` não existe (lista de ferramentas antiga), diga a ele: *"use deepseek_task com task `__wait__ N`"*, trocando N pelo id. Para atualizar a lista, veja [PROBLEMAS.md](PROBLEMAS.md#6-o-claude-só-mostra-a-ferramenta-deepseek_task-lista-antiga).
 
-Textos com mais de **60 mil caracteres** voltam em partes, e o Claude pede as seguintes sozinho.
+Textos com mais de **40 mil caracteres** voltam em partes, e o Claude pede as seguintes sozinho.
 
 **Tamanho × revisão:** você *pode* pedir um texto enorme de uma vez, mas costuma ser melhor pedir **por partes lógicas** (uma seção, um módulo) para o Claude revisar cada uma antes de seguir. Divida para ganhar qualidade, não por causa do tempo.
 
@@ -231,7 +233,7 @@ Endereço (salve nos favoritos):
 https://deepseek-mcp.SEU-SUBDOMINIO.workers.dev/painel#SUA_SENHA
 ```
 
-A parte depois do `#` fica só no seu navegador; ela não é enviada ao servidor. O painel **atualiza a cada 2 segundos** e mostra:
+A parte depois do `#` fica só no seu navegador; ela não é enviada ao servidor. O painel **atualiza a cada 2 segundos enquanto há chamadas rodando** (a cada 15 segundos em repouso, e pausa quando a aba não está visível, para poupar a cota gratuita do Cloudflare) e mostra:
 
 - **Em andamento:** chamadas rodando agora, com os tokens **subindo ao vivo**.
 - **Última hora / Últimas 24h / Total:** tokens, custo estimado e número de chamadas.

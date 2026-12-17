@@ -129,13 +129,14 @@ Ou seja: sempre `npm.cmd` no lugar de `npm` e `npx.cmd` no lugar de `npx`.
 
 **Sintoma:** a ferramenta responde *"⏳ AINDA EM EXECUÇÃO no servidor: ids=[N]..."*.
 
-**Por que acontece:** **não é erro.** É uma tarefa longa. O Claude desiste de esperar uma ferramenta depois de uns 60 segundos, então cada chamada espera no máximo 40. A tarefa **continua rodando no servidor**.
+**Por que acontece:** **não é erro.** É uma tarefa longa. O Claude não espera uma ferramenta para sempre, então cada chamada espera no máximo 3 minutos (40 segundos em clientes que não aceitam resposta em stream). A tarefa **continua rodando no servidor**.
 
 **Como resolver:**
 
 1. Deixe o Claude chamar o `deepseek_wait` até concluir. Se ele parar, diga: *"busque o resultado do id N com deepseek_wait"*.
 2. **Não peça para refazer:** gastaria em dobro.
 3. Acompanhe no painel: a chamada aparece em "Em andamento", com os tokens subindo.
+4. Se, em vez dessa mensagem, a ferramenta **falhar por tempo esgotado** em tarefas longas, o seu aplicativo está cortando chamadas antes de 3 minutos. No `wrangler.toml`, em `[vars]`, acrescente `WAIT_MS = "40000"` e rode `npx wrangler deploy`. A tarefa não se perde: peça ao Claude para ver os ids em andamento com `deepseek_usage` e buscá-los com `deepseek_wait`.
 
 ### 8. Resposta "⛔ INTERROMPIDO PELO USUÁRIO"
 

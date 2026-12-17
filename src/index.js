@@ -16,13 +16,26 @@ import { DASHBOARD_HTML } from "./dashboard.js";
 import * as dsClientModule from "../tools/ds.mjs";
 const DS_CLIENT_SOURCE = dsClientModule.default;
 
-const SERVER_INFO = { name: "deepseek-agent", version: "7.1.1" };
+const SERVER_INFO = { name: "deepseek-agent", version: "7.2.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-// O cliente do Claude desiste de uma chamada de ferramenta após ~60 s. Por isso cada chamada
-// espera no máximo WAIT_MS; o que não terminar continua no servidor e é buscado com deepseek_wait.
-const WAIT_MS = 40000;
-const MAX_RETURN_CHARS = 60000;
+// Quanto cada chamada de ferramenta espera pelo DeepSeek antes de responder "AINDA EM EXECUÇÃO"
+// (o que não terminar continua no servidor e é buscado com deepseek_wait).
+// - Resposta em JSON simples: o cliente desiste se a resposta não COMEÇAR em ~60 s, então a espera
+//   fica em JSON_WAIT_MS.
+// - Resposta em stream (SSE), usada quando o cliente aceita text/event-stream: a resposta começa na
+//   hora e vale o limite por chamada do cliente (documentado: 240 s no claude.ai/Desktop; 5 min sem
+//   progresso no Claude Code). A espera é STREAM_WAIT_MS, ajustável pela var WAIT_MS. Cada espera
+//   extra é um turno do Claude, que reenvia o contexto inteiro: por isso vale esperar mais.
+const JSON_WAIT_MS = 40000;
+const STREAM_WAIT_MS = 180000;
+const STREAM_WAIT_MAX_MS = 230000;
+const KEEPALIVE_MS = 15000;
+const WAITING_TOOLS = new Set(["deepseek_task", "deepseek_batch", "deepseek_json", "deepseek_wait"]);
+// O Claude Code grava em disco (em vez de mostrar) resultados acima de 50.000 caracteres e avisa
+// acima de ~10 mil tokens: o que passar daqui é paginado (offset) ou baixado pelo link raw.
+const MAX_RETURN_CHARS = 40000;
+const BATCH_ITEM_OVERHEAD_CHARS = 420; // cabeçalho, link raw e aviso de recorte de cada item do lote
 const PREVIEW_CHARS = 600;
 const BATCH_MAX_ITEMS = 25;
 const LINK_TTL_MS = 24 * 3600 * 1000;
@@ -204,7 +217,7 @@ const TOOLS = [
     name: "deepseek_wait",
     title: "DeepSeek: aguardar resultado",
     description:
-      "Aguarda até ~40 s e devolve execuções pendentes ('⏳ AINDA EM EXECUÇÃO ids=[...]'). Chame de " +
+      "Aguarda (até alguns minutos) e devolve execuções pendentes ('⏳ AINDA EM EXECUÇÃO ids=[...]'). Chame de " +
       "novo até concluir; nunca refaça a tarefa. Também pagina textos longos (`offset`) e reemite " +
       "links de download (`deliver`).",
     inputSchema: {
@@ -260,41 +273,36 @@ const TOOLS = [
   },
 ];
 
+// Os clientes cortam instruções longas (observado: ~2.048 caracteres). Este texto fica abaixo de
+// 2.000 e traz as regras de segurança primeiro; test/smoke.mjs verifica o tamanho.
 function instructionsFor(origin) {
   return [
     "Claude2Deep: delegue EXECUÇÃO ao DeepSeek-V4.1-Flash (barato); você planeja, divide e revisa.",
+    "REGRAS: (1) se receber INTERROMPIDO, o usuário acionou PARAR: pare e pergunte como seguir, sem " +
+      "contornar; (2) não envie dados pessoais ou sigilosos; (3) revise sempre o resultado: o DeepSeek " +
+      "só vê o que você enviar ou referenciar, não a conversa.",
     "QUANDO USAR: saída esperada muito maior que o que você precisa enviar (rascunhos, testes, docs, " +
       "traduções, extrações em lote). QUANDO NÃO: pequenas edições em arquivos grandes, raciocínio " +
       "difícil, decisões finais.",
-    "ECONOMIZE SEUS TOKENS: (1) com shell disponível, envie arquivos via deepseek_upload_url + curl e " +
-      "passe `files`/`item_files` em vez de colar conteúdo; (2) encadeie etapas com `use_results` em vez " +
-      "de copiar respostas; (3) para salvar um resultado em arquivo, baixe o link `raw` com curl -o em vez " +
-      "de reescrevê-lo, e use deliver='link' quando não precisar ler o texto inteiro.",
-    "IMAGENS: o DeepSeek vê imagens (JPEG/PNG/GIF/WebP) via `images` (file_ids do upload ou links http(s)). " +
-      "Vídeo não: extraia quadros (ffmpeg -vf fps=1) e envie como imagens; HEIC/AVIF: converta para JPEG.",
-    "RACIOCÍNIO: reasoning='off' para tarefas mecânicas (mais rápido/barato); padrão 'high'; 'max' só " +
-      "quando necessário.",
-    "TAREFAS LONGAS: resposta '⏳ AINDA EM EXECUÇÃO ids=[..]' → chame deepseek_wait (ou deepseek_task " +
-      "com task '__wait__ N' se deepseek_wait não existir); nunca refaça. Divida só por lógica/revisão, " +
-      "com o mesmo `job` e `step` descritivo.",
-    "AUTOMAÇÃO (maior economia): cada turno seu reenvia todo o contexto, então laços mecânicos " +
-      "(chamar DeepSeek → aplicar → rodar testes → corrigir) devem rodar num SCRIPT, não em turnos. Com shell: " +
-      `chame deepseek_script_token, baixe o cliente com \`curl -so ds.mjs ${origin}/ds.mjs\`, rode ` +
-      `\`node ds.mjs login --url ${origin} --token <token>\` e use \`node ds.mjs task --task-file p.md ` +
-      "--files a.js --out r.md` (espera sozinho e imprime 1 linha) dentro do seu script de laço; para o script ler o resultado, use " +
-      "`--json` (1 linha JSON estável: id, finish, tokens, custo, arquivo), nunca a linha de resumo. " +
-      "`node ds.mjs` sem argumentos mostra a ajuda. Nunca coloque o token em arquivos versionados.",
-    `GASTO: não há max_tokens; o usuário acompanha em ${origin}/painel e pode PARAR. Se receber ` +
-      "INTERROMPIDO, pare e consulte o usuário.",
-    "O DeepSeek não vê a conversa nem arquivos além do que você enviar/referenciar. Não envie dados " +
-      "pessoais ou sigilosos. Revise sempre o resultado.",
+    "ECONOMIZE SEUS TOKENS: com shell, envie arquivos com deepseek_upload_url + curl e passe " +
+      "`files`/`item_files` em vez de colar conteúdo; encadeie etapas com `use_results`; para salvar " +
+      "em arquivo, use deliver='link' e baixe o link `raw` com curl -o em vez de ler e reescrever.",
+    "RACIOCÍNIO: reasoning='off' em tarefas mecânicas (mais rápido e barato); padrão 'high'; 'max' só " +
+      "se necessário.",
+    "IMAGENS: JPEG/PNG/GIF/WebP via `images` (file_ids do upload ou links). Vídeo: extraia quadros com ffmpeg.",
+    "TAREFAS LONGAS: resposta '⏳ AINDA EM EXECUÇÃO ids=[..]' → deepseek_wait (ou deepseek_task com " +
+      "task '__wait__ N'); nunca refaça. Use o mesmo `job` em todas as etapas.",
+    "AUTOMAÇÃO (maior economia): cada turno seu reenvia todo o contexto, então laços mecânicos (gerar → " +
+      "aplicar → testar → corrigir) devem rodar num SCRIPT, não em turnos: chame deepseek_script_token " +
+      `e siga as instruções dele (cliente em ${origin}/ds.mjs).`,
+    `GASTO: não há max_tokens; o usuário acompanha e pode PARAR em ${origin}/painel.`,
   ].join("\n");
 }
 
 // --- HTTP ---
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, execCtx) {
     const url = new URL(request.url);
 
     if (url.pathname === "/" && request.method === "GET") {
@@ -351,10 +359,14 @@ export default {
       return json(rpcError(null, -32700, "Parse error"), 400);
     }
 
+    // Chamada que espera pelo DeepSeek, de um cliente que aceita stream: responde em SSE.
+    if (wantsStream(request, body)) return streamToolCall(body, env, url.origin, access, execCtx);
+
+    const waitMs = Math.min(JSON_WAIT_MS, streamWaitMs(env));
     const messages = Array.isArray(body) ? body : [body];
     const responses = [];
     for (const msg of messages) {
-      const res = await handle(msg, env, url.origin, access);
+      const res = await handle(msg, env, url.origin, access, waitMs);
       if (res) responses.push(res);
     }
 
@@ -362,6 +374,69 @@ export default {
     return json(Array.isArray(body) ? responses : responses[0]);
   },
 };
+
+// --- resposta em stream (SSE) para chamadas que esperam pelo DeepSeek ---
+
+function streamWaitMs(env) {
+  const v = Number(env.WAIT_MS);
+  return Number.isFinite(v) && v >= 1000 ? Math.min(v, STREAM_WAIT_MAX_MS) : STREAM_WAIT_MS;
+}
+
+function wantsStream(request, msg) {
+  return (
+    !Array.isArray(msg) &&
+    msg?.jsonrpc === "2.0" &&
+    msg.method === "tools/call" &&
+    "id" in msg &&
+    WAITING_TOOLS.has(msg.params?.name) &&
+    /text\/event-stream/i.test(request.headers.get("Accept") || "")
+  );
+}
+
+/**
+ * Responde a um tools/call em SSE (Streamable HTTP): a resposta começa na hora, um sinal periódico
+ * mantém a conexão viva (notifications/progress se o cliente mandou progressToken; senão um
+ * comentário SSE) e a resposta JSON-RPC vai como último evento.
+ */
+function streamToolCall(msg, env, origin, access, execCtx) {
+  const waitMs = streamWaitMs(env);
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const enc = new TextEncoder();
+  const write = (text) => writer.write(enc.encode(text)).catch(() => {}); // cliente pode ter desconectado
+  const send = (obj) => write(`event: message\ndata: ${JSON.stringify(obj)}\n\n`);
+  const progressToken = msg.params?._meta?.progressToken;
+  const started = Date.now();
+
+  write(": stream\n\n");
+  const work = (async () => {
+    const beat = setInterval(() => {
+      const secs = Math.round((Date.now() - started) / 1000);
+      if (progressToken == null) return write(": keep-alive\n\n");
+      send({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: { progressToken, progress: secs, total: Math.round(waitMs / 1000), message: `DeepSeek trabalhando (${secs} s)` },
+      });
+    }, Number(env.TEST_KEEPALIVE_MS) || KEEPALIVE_MS);
+    try {
+      let res;
+      try {
+        res = await handle(msg, env, origin, access, waitMs);
+      } catch (err) {
+        res = rpcError(msg.id, -32603, `Erro interno: ${err?.message || err}`);
+      }
+      await send(res);
+    } finally {
+      clearInterval(beat);
+      await writer.close().catch(() => {});
+    }
+  })();
+  execCtx?.waitUntil?.(work);
+  return new Response(readable, {
+    headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
 
 // --- autenticação ---
 
@@ -576,7 +651,7 @@ async function handleDashboardApi(request, env) {
 
 // --- MCP ---
 
-async function handle(msg, env, origin, access = "master") {
+async function handle(msg, env, origin, access = "master", waitMs = JSON_WAIT_MS) {
   if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return msg && "id" in msg ? rpcError(msg.id, -32600, "Invalid Request") : null;
   }
@@ -600,7 +675,7 @@ async function handle(msg, env, origin, access = "master") {
     case "tools/list":
       return rpcResult(id, { tools: TOOLS });
     case "tools/call":
-      return rpcResult(id, await callTool(params, env, origin, access));
+      return rpcResult(id, await callTool(params, env, origin, access, waitMs));
     default:
       return rpcError(id, -32601, `Method not found: ${method}`);
   }
@@ -612,9 +687,9 @@ const WAIT_VIA_TASK = /^\s*__wait__\s+([\d,\s]+?)(?:\s+offset=(\d+))?\s*$/;
 const UPLOAD_VIA_TASK = /^\s*__upload_url__\s*$/;
 const TOKEN_VIA_TASK = /^\s*__script_token__(?:\s+(\d+(?:\.\d+)?))?\s*$/; // "__script_token__ 12" (horas)
 
-async function callTool(params, env, origin, access = "master") {
+async function callTool(params, env, origin, access = "master", waitMs = JSON_WAIT_MS) {
   const args = params.arguments || {};
-  const ctx = { env, origin, script: access === "script" };
+  const ctx = { env, origin, script: access === "script", waitMs };
   switch (params.name) {
     case "deepseek_script_token":
       // Token de script não emite outro token: a renovação passa sempre pelo Claude no conector.
@@ -982,10 +1057,10 @@ function start(env, args, tool, userContent, { json = false, images = [] } = {})
 
 // --- apresentação dos resultados para o Claude ---
 
-/** Espera até WAIT_MS e formata o estado das chamadas `ids`. */
+/** Espera até ctx.waitMs e formata o estado das chamadas `ids`. */
 async function present(ctx, ids, opts = {}) {
   const { env } = ctx;
-  const states = await ledger(env).wait(ids, Number(env.TEST_WAIT_MS) || WAIT_MS);
+  const states = await ledger(env).wait(ids, Number(env.TEST_WAIT_MS) || ctx.waitMs || JSON_WAIT_MS);
   for (const s of states) {
     if (s.done && (s.ok || s.partial)) s.raw = await signedUrl(env, ctx.origin, "r", s.id, LINK_TTL_MS);
     if (s.done && opts.deliver) s.deliver = opts.deliver;
@@ -1016,6 +1091,7 @@ function appendMeta(result, states) {
     if (s.ok) {
       meta.summary[s.id] = {
         finish: s.finish ?? null,
+        cut: isCut(s),
         in: s.usage?.prompt_tokens ?? null,
         out: s.usage?.completion_tokens ?? null,
         cost: Number((s.cost || 0).toFixed(6)),
@@ -1039,7 +1115,11 @@ function presentStates(states, ids, { offset = 0, batch = false } = {}) {
     return toolText(page(s, offset, MAX_RETURN_CHARS) + footer(s));
   }
 
-  const budget = Math.max(4000, Math.floor(MAX_RETURN_CHARS / Math.max(1, done.length)));
+  // Orçamento por item: o lote inteiro (corpos + cabeçalhos) cabe em MAX_RETURN_CHARS.
+  const budget = Math.max(
+    300,
+    Math.floor((MAX_RETURN_CHARS - states.length * BATCH_ITEM_OVERHEAD_CHARS) / Math.max(1, done.length))
+  );
   let inTok = 0;
   let outTok = 0;
   let cost = 0;
@@ -1062,11 +1142,11 @@ function presentStates(states, ids, { offset = 0, batch = false } = {}) {
       }
       return `${label}: ERRO ===\n${s.error}`;
     }
-    const cut = s.finish === "length";
+    const cut = isCut(s);
     if (cut) truncated++;
     let body;
     if (s.deliver === "link") body = linkBody(s, 300);
-    else if (s.kind === "json") body = jsonOrRaw(s.text);
+    else if (s.kind === "json") body = clipTo(jsonOrRaw(s.text), budget, s);
     else body = page(s, 0, budget);
     const raw = s.deliver === "link" ? "" : ` · raw: ${s.raw}`; // no modo link o URL já está no corpo
     return `${label}${cut ? " (CORTADO)" : ""}${raw} ===\n${body}`;
@@ -1093,7 +1173,41 @@ function presentJson(s) {
         `Saída:\n${s.text.slice(0, MAX_RETURN_CHARS)}${footer(s)}`
     );
   }
-  return toolText(JSON.stringify(parsed, null, 2) + footer(s));
+  // JSON grande: primeiro sem indentação; se ainda não couber, só o link (cortar invalidaria o JSON).
+  const pretty = JSON.stringify(parsed, null, 2);
+  const out = pretty.length <= MAX_RETURN_CHARS ? pretty : JSON.stringify(parsed);
+  if (out.length > MAX_RETURN_CHARS) {
+    return toolText(
+      `[JSON válido com ${out.length} caracteres: grande demais para esta resposta. Baixe com: ` +
+        `curl -s -o ARQUIVO "${s.raw}". Início:]\n${out.slice(0, PREVIEW_CHARS)}\n[…]` +
+        footer(s)
+    );
+  }
+  return toolText(out + footer(s));
+}
+
+function clipTo(text, limit, s) {
+  if (text.length <= limit) return text;
+  return (
+    `${text.slice(0, limit)}\n[… recortado: ${text.length} caracteres no total. Baixe tudo pelo link raw ` +
+    `ou chame deepseek_wait ids=[${s.id}].]`
+  );
+}
+
+/** Resposta incompleta? (`cut` vem do livro-caixa; o teste de `finish` cobre um DO ainda na versão anterior.) */
+function isCut(s) {
+  return s.cut ?? s.finish === "length";
+}
+
+function cutWarning(s) {
+  if (!isCut(s)) return "";
+  const why =
+    {
+      length: "pelo limite do modelo",
+      content_filter: "pelo filtro de conteúdo do DeepSeek",
+      insufficient_system_resource: "por falta de recursos no DeepSeek; refaça a etapa",
+    }[s.finish] || "antes do fim (o stream terminou sem conclusão); refaça a etapa";
+  return `\n⚠ Resposta CORTADA ${why}.`;
 }
 
 function jsonOrRaw(text) {
@@ -1132,7 +1246,7 @@ function pendingMessage(pending, job) {
   const live = pending.reduce((a, s) => a + (s.live_tok || 0), 0);
   return (
     `⏳ AINDA EM EXECUÇÃO no servidor: ids=[${ids}] (${live} tokens gerados até agora). ` +
-    `Chame deepseek_wait com ids=[${ids}] (espera até ${WAIT_MS / 1000} s por chamada; repita até concluir). ` +
+    `Chame deepseek_wait com ids=[${ids}] (repita até concluir). ` +
     `Sem deepseek_wait na sua lista: deepseek_task com task="__wait__ ${ids.replace(/ /g, "")}". ` +
     "NÃO refaça a tarefa nem a execute por conta própria: o resultado não se perde." +
     jobLine(job)
@@ -1149,7 +1263,7 @@ function failure(r) {
 
 function footer(r) {
   const u = r.usage || {};
-  const warn = r.finish === "length" ? "\n⚠ Resposta CORTADA pelo limite do modelo." : "";
+  const warn = cutWarning(r);
   const secs = r.ended && r.started ? ` · ${Math.round((r.ended - r.started) / 1000)}s` : "";
   const raw = r.raw ? ` · raw: ${r.raw}` : "";
   return (

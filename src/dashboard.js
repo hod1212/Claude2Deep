@@ -168,7 +168,7 @@ footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
     const liveCost = s.active.reduce((a, c) => a + c.live_cost, 0);
     $("tActive").textContent = s.active.length ? s.active.length + (s.active.length === 1 ? " chamada" : " chamadas") : "nenhuma";
     $("tActiveS").textContent = s.active.length ? tok(liveTok) + " tokens gerados · ≈ " + usd(liveCost) : "";
-    const tile = (id, t) => { $(id).textContent = tok(t.in_tok + t.out_tok) + " tok"; $(id + "S").textContent = usd(t.cost) + " · " + nf.format(t.calls) + " chamadas"; };
+    const tile = (id, t) => { $(id).textContent = tok(t.in_tok + t.out_tok) + " tok"; $(id + "S").textContent = usd(t.cost) + " · " + nf.format(t.calls) + " chamadas" + (t.in_tok ? " · " + Math.round((100 * (t.cache_tok || 0)) / t.in_tok) + "% da entrada em cache" : ""); };
     tile("tHour", s.hour); tile("tDay", s.day); tile("tTotal", s.total);
 
     // gráfico

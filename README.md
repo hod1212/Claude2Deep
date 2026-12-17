@@ -16,7 +16,7 @@ Você cadastra uma vez e ele funciona no **claude.ai**, nos **apps** (desktop e 
 
 - 🧠➡️🦾 **Delegação:** o Claude manda ao DeepSeek rascunhos, códigos, testes, traduções, resumos e extrações de dados.
 - ⚡ **Sempre o DeepSeek-V4.1-Flash**, o melhor custo-benefício, com raciocínio ajustável (desligado para tarefas mecânicas: mais rápido e barato).
-- 🔁 **Automação sem gastar turnos:** tokens de script temporários + o cliente `ds.mjs` deixam laços inteiros (gerar → testar → corrigir) rodarem num script, com o Claude só no começo e no fim. É a maior economia em sessões longas.
+- 🔁 **Um comando por delegação e automação sem gastar turnos:** com o cliente `ds.mjs`, o Claude envia os arquivos, chama o DeepSeek, espera e grava o resultado (inclusive os arquivos de código, com `--apply`) em um único comando. Laços inteiros (gerar → testar → corrigir) rodam num script, com o Claude só no começo e no fim. É a maior economia em sessões longas.
 - 🖼️ **Imagens:** o DeepSeek lê prints, fotos e gráficos (JPEG, PNG, GIF, WebP). Vídeo vira uma sequência de quadros.
 - 🪙 **Feito para o Claude economizar:** arquivos enviados por link (sem o Claude reescrever conteúdo), reaproveitamento de resultados entre etapas e download direto dos resultados.
 - 📦 **Lotes:** a mesma tarefa em até 25 itens em paralelo.

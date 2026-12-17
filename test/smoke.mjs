@@ -90,7 +90,8 @@ let r = await (await req("/mcp/s3cret", { jsonrpc: "2.0", id: 1, method: "initia
 assert.equal(r.result.protocolVersion, "2025-06-18");
 assert.match(r.result.instructions, /https:\/\/x\.dev\/painel/);
 assert.match(r.result.instructions, /deepseek_upload_url/);
-assert.match(r.result.instructions, /AUTOMAÇÃO[\s\S]*deepseek_script_token[\s\S]*https:\/\/x\.dev\/ds\.mjs/);
+// com terminal, o caminho recomendado é o ds.mjs (um comando por delegação)
+assert.match(r.result.instructions, /ds\.mjs check[\s\S]*deepseek_script_token[\s\S]*https:\/\/x\.dev\/ds\.mjs[\s\S]*AUTOMAÇÃO/);
 // Os clientes cortam instruções longas (~2.048 caracteres): cabem mesmo com um endereço comprido,
 // e as regras de segurança vêm no começo.
 {
@@ -107,6 +108,16 @@ assert.deepEqual(r.result.tools.map((t) => t.name),
   ["deepseek_task", "deepseek_batch", "deepseek_json", "deepseek_wait", "deepseek_upload_url", "deepseek_script_token", "deepseek_usage"]);
 assert.ok(!JSON.stringify(r.result.tools).includes('"model"'), "parâmetro model não deve ser exposto");
 assert.ok(!JSON.stringify(r.result.tools).includes('"max_tokens"'), "parâmetro max_tokens não deve ser exposto");
+{
+  const [task, batch, jsonTool] = r.result.tools;
+  const common = ["images", "files", "use_results", "job", "step", "preset", "reasoning", "temperature", "system", "deliver"];
+  for (const tool of [batch, jsonTool]) {
+    assert.deepEqual(common.filter((k) => !tool.inputSchema.properties[k]?.description), [], "cada ferramenta continua autoexplicativa");
+    assert.deepEqual(tool.inputSchema.properties.preset.enum, task.inputSchema.properties.preset.enum);
+    assert.ok(JSON.stringify(tool).length < 0.75 * JSON.stringify(task).length, "sem repetir as descrições longas");
+  }
+  assert.ok(JSON.stringify(r.result.tools).length < 9600, `tools/list com ${JSON.stringify(r.result.tools).length} caracteres`);
+}
 
 // --- custo (só flash) ---
 assert.equal(costOf("qualquer", { prompt_tokens: 1e6, prompt_cache_hit_tokens: 0, completion_tokens: 1e6 }), 1.5);
@@ -117,7 +128,7 @@ let res = await call("deepseek_task", { task: "diga hello", context: "ctx", pres
 assert.equal(res.isError, false, text(res));
 assert.match(text(res), /^OK: hello/);
 assert.match(text(res), /\[ds id=\d+ · fim=stop · in=10 · out=5 · ≈US\$ [\d.]+ · \d+s · raw: https:\/\/x\.dev\/r\//);
-assert.match(text(res), /\[job "j1": 1 chamadas/);
+assert.ok(!text(res).includes("[job"), "o total do job não se repete em cada resposta");
 assert.equal(calls[0].url, "https://api.deepseek.com/chat/completions");
 assert.equal(calls[0].body.stream, true);
 assert.equal(calls[0].body.model, "deepseek-flash");
@@ -132,7 +143,7 @@ res = await call("deepseek_task", { task: "de novo", job: "j1", step: "2/2", max
 assert.equal(calls[0].body.max_tokens, 384000, "max_tokens do orquestrador é ignorado");
 assert.equal(calls[0].body.model, "deepseek-flash", "model do orquestrador é ignorado");
 assert.equal(calls[0].body.temperature, undefined, "temperature só vale com reasoning off");
-assert.match(text(res), /\[job "j1": 2 chamadas · in=20 · out=10/);
+assert.match(text(await call("deepseek_usage", { job: "j1" })), /- j1: 2 chamadas · in=20 · out=10/, "o total do job fica em deepseek_usage");
 
 res = await call("deepseek_task", { task: "traduza", reasoning: "off", temperature: 0 });
 assert.deepEqual(calls[0].body.thinking, { type: "disabled" });
@@ -195,6 +206,9 @@ assert.equal((await get(url.replace(/e=\d+/, "e=1000"))).status, 403, "expirado/
 reply = () => "L".repeat(5000);
 res = await call("deepseek_task", { task: "x", deliver: "link" });
 assert.match(text(res), /Entregue por link: 5000 caracteres/);
+assert.equal(text(res).match(/https:\/\/x\.dev\/r\//g).length, 1, "o link aparece uma vez só");
+url = text(res).match(/curl -s -o ARQUIVO "(https:\/\/x\.dev\/r\/\d+\?e=\d+&s=[\w-]+)"/)[1];
+assert.equal(await (await get(url)).text(), "L".repeat(5000));
 assert.ok(text(res).length < 2000, "resposta curta no modo link");
 const linkId = Number(text(res).match(/ds id=(\d+)/)[1]);
 res = await call("deepseek_wait", { ids: [linkId], deliver: "inline" });
@@ -203,6 +217,8 @@ assert.match(text(res), /^L{5000}/);
 // --- upload de arquivos + files + item_files + use_results ---
 res = await call("deepseek_upload_url", {});
 const upUrl = text(res).match(/(https:\/\/x\.dev\/u\?e=\d+&s=[\w-]+)/)[1];
+assert.equal(text(res).match(/https:\/\/x\.dev\/u\?/g).length, 1, "o link de envio aparece uma vez só");
+assert.ok(text(res).length < 600, "texto do envio enxuto");
 const form = new FormData();
 form.append("f", new File(["def a():\n    return 1\n"], "src/a.py"));
 form.append("f", new File(["def b():\n    return 2\n"], "src/b.py"));
@@ -224,7 +240,7 @@ assert.equal(calls.length, 0);
 reply = () => "revisado";
 res = await call("deepseek_task", { task: "revise", files: [files[0].file_id, rawFile.file_id] });
 assert.equal(res.isError, false, text(res));
-assert.match(calls[0].body.messages[1].content, /### Arquivo: src\/a\.py \(f\d+\)\n```\ndef a\(\)/);
+assert.match(calls[0].body.messages[1].content, /### Arquivo: src\/a\.py\n```\ndef a\(\)/);
 assert.match(calls[0].body.messages[1].content, /### Arquivo: notas\.txt/);
 const revId = Number(text(res).match(/ds id=(\d+)/)[1]);
 
@@ -246,11 +262,41 @@ assert.match(calls[0].body.messages[1].content, /### Resultado da chamada/);
 res = await call("deepseek_task", { task: "x", use_results: [99999] });
 assert.equal(res.isError, true);
 
+// --- ordem do prompt favorece o cache do DeepSeek: material estável primeiro, tarefa por último ---
+up = await worker.fetch(new Request(upUrl, { method: "POST", body: "def a():\n    return 1\n", headers: { "X-File-Name": "src/a.py" } }), env);
+const again = (await up.json()).files[0]; // mesmo conteúdo reenviado: id novo
+assert.notEqual(again.file_id, files[0].file_id);
+await call("deepseek_task", { task: "volta 1: gere testes", files: [files[0].file_id], context: "erro A" });
+const round1 = calls[0].body.messages[1].content;
+await call("deepseek_task", { task: "volta 2: corrija o erro", files: [again.file_id], context: "erro B" });
+const round2 = calls[0].body.messages[1].content;
+const stable = (c) => c.slice(0, c.indexOf("## Contexto"));
+assert.equal(stable(round1), stable(round2), "o mesmo arquivo reenviado gera o mesmo prefixo (cache)");
+assert.match(stable(round1), /^A seguir vem o material[^\n]*\n\n## Arquivos\n\n### Arquivo: src\/a\.py\n```\ndef a\(\)/);
+assert.ok(round1.endsWith("## Contexto\nerro A\n\n## Tarefa\nvolta 1: gere testes"), "contexto e tarefa vêm por último");
+assert.ok(!/\(f\d+\)/.test(round1), "o id do arquivo não entra no prompt");
+await call("deepseek_task", { task: "junte", files: [files[0].file_id], use_results: [revId] });
+assert.match(calls[0].body.messages[1].content, /## Arquivos[\s\S]*## Resultados de etapas anteriores[\s\S]*## Tarefa\njunte$/);
+await call("deepseek_task", { task: "só a tarefa" });
+assert.equal(calls[0].body.messages[1].content, "só a tarefa", "sem material, o pedido vai puro");
+
 reply = (body) => `testes para ${body.messages[1].content.match(/### Arquivo: (\S+)/)[1]}`;
 res = await call("deepseek_batch", { task: "gere testes", item_files: files.map((f) => f.file_id), job: "testes" });
+assert.match(calls[0].body.messages[1].content, /^## Tarefa\ngere testes\n\n## Item 1 de 2\n### Arquivo: src\/a\.py\n/);
 assert.equal(calls.length, 2);
-assert.match(text(res), /=== src\/a\.py \(1\/2\) · id \d+ · raw: https:\/\/x\.dev\/r\/\d+\?[^ ]+ ===\ntestes para src\/a\.py/);
-assert.match(text(res), /=== src\/b\.py \(2\/2\) · id \d+ · raw: [^ ]+ ===\ntestes para src\/b\.py/);
+assert.match(text(res), /=== src\/a\.py \(1\/2\) · id \d+ ===\ntestes para src\/a\.py/);
+assert.match(text(res), /=== src\/b\.py \(2\/2\) · id \d+ ===\ntestes para src\/b\.py/);
+// lote: UM link para todos os itens (ID no lugar do id), válido só para os ids do lote
+{
+  const tpl = text(res).match(/raw de cada item: (https:\/\/x\.dev\/r\/ID\?e=\d+&g=[\d.-]+&s=[\w-]+) \(troque ID/)[1];
+  assert.equal(text(res).match(/https:\/\/x\.dev\/r\//g).length, 1, "um link no lote inteiro");
+  const [idA, idB] = [...text(res).matchAll(/· id (\d+) ===/g)].map((m) => Number(m[1]));
+  assert.equal(await (await get(tpl.replace("ID", idA))).text(), "testes para src/a.py");
+  assert.equal(await (await get(tpl.replace("ID", idB))).text(), "testes para src/b.py");
+  assert.equal((await get(tpl.replace("ID", revId))).status, 403, "não serve para resultado de fora do lote");
+  assert.equal((await get(tpl.replace("ID", idA).replace(/g=[\d.-]+/, `g=${revId}-${idB}`))).status, 403, "lista de ids adulterada");
+  assert.equal((await get(tpl.replace("ID", idA).replace(/e=\d+/, "e=1000"))).status, 403, "expirado/alterado");
+}
 
 // --- imagens ---
 const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
@@ -341,10 +387,10 @@ reply = (body) => {
 res = await call("deepseek_batch", { task: "traduza", items: ["a", "b", "c"], shared_context: "glossário", job: "lote" });
 assert.equal(calls.length, 5, "o item 2 (erro 500) é tentado 3 vezes");
 assert.match(text(res), /respondeu 500[\s\S]*após 3 tentativas/);
-assert.match(calls[0].body.messages[1].content, /^## Tarefa\ntraduza\n\n## Contexto comum\nglossário\n\n## Item 1 de 3\na$/);
+assert.match(calls[0].body.messages[1].content, /^A seguir vem o material[^\n]*\n\n## Contexto comum\nglossário\n\n## Tarefa\ntraduza\n\n## Item 1 de 3\na$/);
 let t = text(res);
-assert.match(t, /=== item 1 \(1\/3\) · id \d+ · raw: [^ ]+ ===\nresultado 1[\s\S]*=== item 2 \(2\/3\) · id \d+: ERRO ===[\s\S]*=== item 3 \(3\/3\) · id \d+ · raw: [^ ]+ ===\nresultado 3/);
-assert.match(t, /\[ds lote · 3 chamadas · ok=2 · erro=1 · interrompidas=0 · pendentes=0/);
+assert.match(t, /=== item 1 \(1\/3\) · id \d+ ===\nresultado 1[\s\S]*=== item 2 \(2\/3\) · id \d+: ERRO ===[\s\S]*=== item 3 \(3\/3\) · id \d+ ===\nresultado 3/);
+assert.match(t, /\[ds lote · 3 chamadas · ok=2 · erro=1 · in=20 · out=10 · ≈US\$ [\d.]+\]\n\[raw de cada item: /, "só contadores diferentes de zero");
 assert.equal(res.isError, false);
 res = await call("deepseek_batch", { task: "x", items: Array(26).fill("i") });
 assert.equal(res.isError, true);
@@ -383,7 +429,9 @@ assert.match(text(res), /^x{30}/);
 env.TEST_WAIT_MS = "200";
 reply = (body) => (/Item 2/.test(body.messages[1].content) ? { delayMs: 20, count: 30 } : "rápido");
 res = await call("deepseek_batch", { task: "t", items: ["a", "b"], job: "async" });
-assert.match(text(res), /item 1 \(1\/2\) · id \d+ · raw: [^ ]+ ===\nrápido/);
+assert.match(text(res), /item 1 \(1\/2\) · id \d+ ===\nrápido/);
+assert.match(text(res), /pendentes=1/);
+assert.ok(text(res).length < 700, "aviso de pendente curto");
 const pendId = Number(text(res).match(/item 2 \(2\/2\) · id (\d+): EM EXECUÇÃO/)[1]);
 env.TEST_WAIT_MS = "5000";
 res = await call("deepseek_wait", { ids: [pendId] });
@@ -402,6 +450,11 @@ reply = () => "z".repeat(5000);
 res = await call("deepseek_batch", { task: "t", items: Array(25).fill("i") });
 assert.ok(text(res).length < 50000, `lote devolveu ${text(res).length} caracteres`);
 assert.match(text(res), /ok=25/);
+// lote por link: sem repetir a frase de instrução nem o link em cada item
+res = await call("deepseek_batch", { task: "t", items: Array(25).fill("i"), deliver: "link" });
+assert.equal(text(res).match(/https:\/\/x\.dev\/r\//g).length, 1);
+assert.equal(text(res).match(/curl -s -o/g).length, 1);
+assert.match(text(res), /=== item 1 \(1\/25\) · id \d+ ===\n\(5000 caracteres; prévia\)\nz{300}\n\[…\]/);
 // JSON grande demais: só o link, sem cortar o JSON no meio
 reply = () => JSON.stringify({ blob: "j".repeat(60000) });
 res = await call("deepseek_json", { task: "x", schema: "{}" });
@@ -491,6 +544,7 @@ const callsBefore = p.body.total.calls;
 let sqlBefore = sqlCount;
 await panel("summary");
 assert.equal(sqlCount - sqlBefore, 2, "painel em repouso: só PARAR e chamadas ativas vão ao banco");
+assert.equal(typeof p.body.total.cache_tok, "number", "o painel mostra quanto da entrada veio do cache");
 reply = () => "invalida o cache";
 await call("deepseek_task", { task: "x", job: "cache" });
 p = await panel("summary");
@@ -502,7 +556,8 @@ assert.equal(p.body.recent[0].job, "cache");
 res = await call("deepseek_script_token", { hours: 2 });
 assert.equal(res.isError, false, text(res));
 const stoken = text(res).match(/(c2d_\d+\.[\w-]+)/)[1];
-assert.match(text(res), /curl -so ds\.mjs https:\/\/x\.dev\/ds\.mjs/);
+assert.match(text(res), /fetch\('https:\/\/x\.dev\/ds\.mjs'\)[^\n]*; node ds\.mjs login --url https:\/\/x\.dev --token c2d_/, "preparo em um comando só");
+assert.match(text(res), /--apply/);
 const exp = Number(stoken.match(/^c2d_(\d+)/)[1]);
 assert.ok(exp > Date.now() + 1.9 * 3600e3 && exp < Date.now() + 2.1 * 3600e3, "validade de 2 h");
 const asScript = (body) => req("/mcp", body, { Authorization: "Bearer " + stoken });
@@ -517,6 +572,11 @@ const forged = stoken.replace(/\.[\w-]+$/, ".AAAAAAAAAAAAAAAAAAAAAAAA");
 assert.equal((await req("/mcp", { jsonrpc: "2.0", id: 4, method: "ping" }, { Authorization: "Bearer " + forged })).status, 404);
 const extended = stoken.replace(/^c2d_\d+/, "c2d_" + (exp + 3600e3));
 assert.equal((await req("/mcp", { jsonrpc: "2.0", id: 5, method: "ping" }, { Authorization: "Bearer " + extended })).status, 404, "não dá para estender a validade");
+// lote chamado por script: um link por item, como antes (cópias antigas do ds.mjs leem do texto)
+reply = () => "lote de script";
+sr = await (await asScript({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "deepseek_batch", arguments: { task: "x", items: ["a", "b"] } } })).json();
+assert.equal(sr.result.content[0].text.match(/· id \d+ · raw: https:\/\/x\.dev\/r\/\d+\?e=\d+&s=[\w-]+ ===/g).length, 2);
+assert.ok(!sr.result.content[0].text.includes("/r/ID?"));
 // metadados estruturados só para scripts (o Claude no conector não paga por eles)
 reply = () => "conteúdo";
 sr = await (await asScript({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "deepseek_task", arguments: { task: "x", job: "meta" } } })).json();

@@ -16,7 +16,7 @@ import { DASHBOARD_HTML } from "./dashboard.js";
 import * as dsClientModule from "../tools/ds.mjs";
 const DS_CLIENT_SOURCE = dsClientModule.default;
 
-const SERVER_INFO = { name: "deepseek-agent", version: "7.2.0" };
+const SERVER_INFO = { name: "deepseek-agent", version: "7.3.0" };
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 // Quanto cada chamada de ferramenta espera pelo DeepSeek antes de responder "AINDA EM EXECUÇÃO"
@@ -100,7 +100,8 @@ const COMMON_PROPS = {
     items: { type: "string" },
     description:
       "Ids de arquivos enviados via deepseek_upload_url (ex.: [\"f12\",\"f13\"]). O servidor insere o " +
-      "conteúdo no contexto. Prefira isto a colar arquivos em `context`: não custa seus tokens de saída.",
+      "conteúdo no contexto (o DeepSeek os vê pelo nome: cite-os assim na tarefa). Prefira isto a colar " +
+      "arquivos em `context`: não custa seus tokens de saída.",
   },
   use_results: {
     type: "array",
@@ -145,6 +146,22 @@ const COMMON_PROPS = {
   },
 };
 
+// Os mesmos parâmetros em versão curta, para deepseek_batch e deepseek_json. Cada ferramenta pode
+// ser carregada sozinha, então continua autoexplicativa; as orientações longas ficam em
+// deepseek_task e nas instruções, em vez de aparecerem três vezes.
+const COMMON_PROPS_SHORT = {
+  images: { type: "array", items: { type: "string" }, description: "Imagens: file_ids do upload e/ou links http(s)." },
+  files: { type: "array", items: { type: "string" }, description: 'Ids de arquivos enviados (ex.: ["f12"]); entram no contexto.' },
+  use_results: { type: "array", items: { type: "integer" }, description: "Ids de chamadas cujo resultado entra no contexto." },
+  job: { type: "string", description: "Nome do trabalho (o mesmo em todas as etapas)." },
+  step: { type: "string", description: "Rótulo da etapa." },
+  preset: { type: "string", enum: Object.keys(PRESETS), description: "Perfil do executor (padrão: general)." },
+  reasoning: { type: "string", enum: REASONING, description: "off = tarefas mecânicas (rápido, barato); high = padrão." },
+  temperature: { type: "number", minimum: 0, maximum: 2, description: "Só com reasoning='off'." },
+  system: { type: "string", description: "Instrução de sistema adicional." },
+  deliver: { type: "string", enum: DELIVER, description: "link = só prévia + URL para baixar (padrão: inline)." },
+};
+
 const TOOLS = [
   {
     name: "deepseek_task",
@@ -187,7 +204,7 @@ const TOOLS = [
           description: "Ids de arquivos enviados; cada arquivo vira um item.",
         },
         shared_context: { type: "string", description: "Contexto comum a todos os itens." },
-        ...COMMON_PROPS,
+        ...COMMON_PROPS_SHORT,
       },
       required: ["task"],
       additionalProperties: false,
@@ -206,7 +223,7 @@ const TOOLS = [
         task: { type: "string", description: "O que extrair/produzir." },
         schema: { type: "string", description: 'Exemplo JSON ou JSON Schema. Ex.: {"nome":"string","valor":0}' },
         context: { type: "string", description: "Fonte curta em texto. Para arquivos, use `files`." },
-        ...COMMON_PROPS,
+        ...COMMON_PROPS_SHORT,
       },
       required: ["task", "schema"],
       additionalProperties: false,
@@ -238,7 +255,8 @@ const TOOLS = [
     description:
       "Gera uma URL assinada (60 min) para você enviar arquivos de texto e imagens com curl, sem gastar tokens de " +
       "saída copiando conteúdo. Devolve os file_ids para usar em `files` ou `item_files`. Só funciona " +
-      "onde você executa comandos (ex.: Claude Code).",
+      "onde você executa comandos (ex.: Claude Code); lá, o cliente ds.mjs faz envio + tarefa + espera + " +
+      "gravação em um comando só (veja deepseek_script_token).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: false, openWorldHint: false },
   },
@@ -246,9 +264,10 @@ const TOOLS = [
     name: "deepseek_script_token",
     title: "DeepSeek: token para scripts",
     description:
-      "Emite um token TEMPORÁRIO (padrão 12 h, máx. 24 h) para scripts chamarem o DeepSeek direto, sem " +
-      "passar por você a cada etapa. Use para automatizar laços (gerar → aplicar → testar → corrigir) " +
-      "com o cliente ds.mjs: cada volta do laço deixa de custar turnos seus, que reenviam todo o contexto. " +
+      "Emite um token TEMPORÁRIO (padrão 12 h, máx. 24 h) e o comando que instala o cliente ds.mjs. Com " +
+      "ele, cada delegação é UM comando de terminal (envia arquivos, executa, espera, grava o resultado " +
+      "e os arquivos de código) e laços (gerar → aplicar → testar → corrigir) rodam num script, sem " +
+      "custar turnos seus, que reenviam todo o contexto. " +
       "O token só aciona as ferramentas do DeepSeek (passa pelo painel e obedece ao PARAR), não emite " +
       "outros tokens e expira sozinho. Só funciona onde você executa comandos (ex.: Claude Code).",
     inputSchema: {
@@ -284,17 +303,20 @@ function instructionsFor(origin) {
     "QUANDO USAR: saída esperada muito maior que o que você precisa enviar (rascunhos, testes, docs, " +
       "traduções, extrações em lote). QUANDO NÃO: pequenas edições em arquivos grandes, raciocínio " +
       "difícil, decisões finais.",
-    "ECONOMIZE SEUS TOKENS: com shell, envie arquivos com deepseek_upload_url + curl e passe " +
-      "`files`/`item_files` em vez de colar conteúdo; encadeie etapas com `use_results`; para salvar " +
-      "em arquivo, use deliver='link' e baixe o link `raw` com curl -o em vez de ler e reescrever.",
+    "COM TERMINAL (ex.: Claude Code), prefira o cliente ds.mjs às ferramentas: UM comando envia os " +
+      "arquivos, executa, espera e grava o resultado em disco (`--apply` grava os arquivos de código), " +
+      "e você lê só 1 linha. Preparo: `node ds.mjs check`; se falhar, chame deepseek_script_token e " +
+      `rode o comando que ele devolve (cliente em ${origin}/ds.mjs). AUTOMAÇÃO: laços mecânicos (gerar → ` +
+      "aplicar → testar → corrigir) rodam num SCRIPT com o ds.mjs, não em turnos seus, que reenviam " +
+      "todo o contexto.",
+    "SEM O ds.mjs: não cole arquivos em `context` (com shell: deepseek_upload_url + curl e " +
+      "`files`/`item_files`); encadeie etapas com `use_results`; para salvar em arquivo, use " +
+      "deliver='link' e curl -o no link `raw`.",
     "RACIOCÍNIO: reasoning='off' em tarefas mecânicas (mais rápido e barato); padrão 'high'; 'max' só " +
       "se necessário.",
     "IMAGENS: JPEG/PNG/GIF/WebP via `images` (file_ids do upload ou links). Vídeo: extraia quadros com ffmpeg.",
     "TAREFAS LONGAS: resposta '⏳ AINDA EM EXECUÇÃO ids=[..]' → deepseek_wait (ou deepseek_task com " +
       "task '__wait__ N'); nunca refaça. Use o mesmo `job` em todas as etapas.",
-    "AUTOMAÇÃO (maior economia): cada turno seu reenvia todo o contexto, então laços mecânicos (gerar → " +
-      "aplicar → testar → corrigir) devem rodar num SCRIPT, não em turnos: chame deepseek_script_token " +
-      `e siga as instruções dele (cliente em ${origin}/ds.mjs).`,
     `GASTO: não há max_tokens; o usuário acompanha e pode PARAR em ${origin}/painel.`,
   ].join("\n");
 }
@@ -524,8 +546,46 @@ async function verifySigned(env, url, kind, id) {
   return safeEqual(s, await sign(env, `${kind}:${id}:${e}`));
 }
 
+// --- um link para vários resultados (lote) ---
+// Em vez de um link assinado por item, o lote traz um só, com ID no lugar do id. O parâmetro "g"
+// lista os ids permitidos de forma compacta ("12-14.16") e a assinatura cobre exatamente essa
+// lista: o link não serve para nenhum outro resultado.
+function packIds(ids) {
+  const sorted = [...new Set(ids)].sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < sorted.length; i++) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === sorted[j] + 1) j++;
+    out.push(j > i ? `${sorted[i]}-${sorted[j]}` : `${sorted[i]}`);
+    i = j;
+  }
+  return out.join(".");
+}
+
+function inPack(g, id) {
+  return g.split(".").some((part) => {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(part);
+    return m && id >= Number(m[1]) && id <= Number(m[2] ?? m[1]);
+  });
+}
+
+async function groupUrl(env, origin, ids, ttl) {
+  const e = Date.now() + ttl;
+  const g = packIds(ids);
+  return `${origin}/r/ID?e=${e}&g=${g}&s=${await sign(env, `rg:${g}:${e}`)}`;
+}
+
+async function verifyGroup(env, url, id) {
+  if (!secretOf(env)) return false;
+  const e = Number(url.searchParams.get("e"));
+  const g = url.searchParams.get("g") || "";
+  if (!Number.isFinite(e) || e < Date.now() || !/^[\d.-]{1,600}$/.test(g) || !inPack(g, id)) return false;
+  return safeEqual(url.searchParams.get("s") || "", await sign(env, `rg:${g}:${e}`));
+}
+
 async function handleDownload(id, url, env) {
-  if (!(await verifySigned(env, url, "r", id))) {
+  const ok = url.searchParams.has("g") ? await verifyGroup(env, url, id) : await verifySigned(env, url, "r", id);
+  if (!ok) {
     return new Response("Link inválido ou expirado. Chame deepseek_wait com o id para gerar outro.", { status: 403 });
   }
   const text = await ledger(env).resultText(id);
@@ -795,13 +855,14 @@ async function runBatch(args, ctx) {
 
   const m = await material(ctx.env, args);
   if (m.error) return toolError(m.error);
-  const shared = [args.shared_context, m.text].filter(Boolean).join("\n\n");
+  const shared = [m.text, args.shared_context].filter(Boolean).join("\n\n");
 
   const ids = [];
   for (let i = 0; i < items.length; i++) {
-    // Prefixo comum (tarefa + contexto comum) primeiro: aproveita o cache de contexto do DeepSeek.
-    const parts = [`## Tarefa\n${args.task}`];
-    if (shared) parts.push(`## Contexto comum\n${shared}`);
+    // Prefixo comum (contexto comum, depois a tarefa) primeiro e o item por último: os itens do
+    // lote, e lotes seguintes sobre o mesmo material, aproveitam o cache de contexto do DeepSeek.
+    const parts = shared ? [MATERIAL_FIRST, `## Contexto comum\n${shared}`] : [];
+    parts.push(`## Tarefa\n${args.task}`);
     parts.push(`## Item ${i + 1} de ${items.length}\n${items[i].text}`);
     const step = `${args.step ? args.step + " · " : ""}${items[i].label} (${i + 1}/${items.length})`;
     const images = [...m.images, ...(items[i].images || [])]; // imagens comuns + a do item
@@ -828,17 +889,10 @@ async function runUploadUrl(ctx) {
   const until = new Date(Date.now() + UPLOAD_TTL_MS).toISOString().slice(11, 16);
   return toolText(
     [
-      `URL de upload (válida até ${until} UTC):`,
-      url,
-      "",
-      "Envie arquivos de texto (UTF-8) e/ou imagens (JPEG, PNG, GIF, WebP; até 10 MB cada); o `filename` vira o rótulo:",
+      `Envie com (link válido até ${until} UTC; no PowerShell use curl.exe; o \`filename\` vira o nome do arquivo):`,
       `curl -s -X POST "${url}" -F "f=@src/a.py;filename=src/a.py" -F "f=@src/b.py;filename=src/b.py"`,
-      "(No PowerShell use curl.exe.) Resposta:",
-      '{"files":[{"file_id":"f12","name":"src/a.py","chars":1234}, ...]}',
-      "",
-      "Depois use `files: [\"f12\", ...]` (texto e imagens) ou `images` em qualquer ferramenta, ou `item_files` no deepseek_batch " +
-        `(um item por arquivo). Até ${UPLOAD_MAX_FILES} arquivos por envio; expiram em 7 dias.`,
-      "Vídeo não é aceito pelo DeepSeek: extraia quadros com ffmpeg e envie-os como imagens.",
+      `Aceita texto (UTF-8) e imagens (JPEG/PNG/GIF/WebP, até 10 MB cada), até ${UPLOAD_MAX_FILES} arquivos por envio; expiram em 7 dias.`,
+      'Resposta: {"files":[{"file_id":"f12","name":"src/a.py","chars":1234}, ...]}. Use os ids em `files`, `images` ou `item_files`.',
     ].join("\n")
   );
 }
@@ -847,25 +901,23 @@ async function runScriptToken(args, ctx) {
   const hours = Math.min(24, Math.max(1, Number(args.hours) || 12));
   const { token, exp } = await mintScriptToken(ctx.env, hours * 3600 * 1000);
   const o = ctx.origin;
+  // O download usa o próprio Node (funciona igual em bash e PowerShell, onde `curl` é outro comando)
+  // e os dois passos vão numa linha só, separados por ";": um único comando para o Claude.
   return toolText(
     [
-      `Token de script (válido até ${new Date(exp).toISOString().slice(0, 16).replace("T", " ")} UTC):`,
-      token,
+      `Token de script (válido até ${new Date(exp).toISOString().slice(0, 16).replace("T", " ")} UTC). Preparo, em UM comando:`,
+      `  node -e "fetch('${o}/ds.mjs').then(r=>r.text()).then(t=>require('fs').writeFileSync('ds.mjs',t))"; node ds.mjs login --url ${o} --token ${token}`,
       "",
-      "Configuração (uma vez por máquina/ambiente; a credencial fica em ~/.claude2deep.json, fora do projeto):",
-      `  curl -so ds.mjs ${o}/ds.mjs`,
-      `  node ds.mjs login --url ${o} --token ${token}`,
+      "Depois, cada delegação é um comando (envia os arquivos, espera o DeepSeek, grava e imprime 1 linha):",
+      "  node ds.mjs task --task-file pedido.md --files src/a.js src/b.js --preset code --apply   (grava os arquivos \"### caminho\" da resposta)",
+      "  node ds.mjs task --task-file pedido.md --files notas.md --out resposta.md --job X --step Y",
+      '  node ds.mjs batch --task-file pedido.md --item-files "src/*.js" --out-dir saida/',
+      "  node ds.mjs check   (credencial ainda válida?)",
+      "Em scripts, acrescente --json (1 linha JSON estável). Saída: 0 ok · 1 erro · 2 PARAR · 3 token ausente/expirado.",
+      "`node ds.mjs` mostra todas as opções (--to, --root, --dry-run, --images, --schema-file, --use-results…).",
       "",
-      "Uso típico dentro de um script de laço (cada comando espera o DeepSeek sozinho e imprime 1 linha):",
-      "  node ds.mjs task --task-file pedido.md --files src/a.js src/b.js --preset code --job X --step Y --out resposta.md",
-      "  node ds.mjs batch --task-file pedido.md --item-files src/*.js --out-dir saida/",
-      "  node ds.mjs task --task \"descreva\" --images tela.png --reasoning off --out desc.md",
-      "Em scripts, acrescente --json: imprime 1 linha JSON estável {ok, id, finish, in, out_tokens, cost, job, chars, file}.",
-      "Códigos de saída: 0 ok · 1 erro · 2 PARAR acionado no painel · 3 token ausente/expirado.",
-      "Rode `node ds.mjs` sem argumentos para a ajuda completa.",
-      "",
-      "Regras: não grave o token em arquivos do projeto nem em commits; ao expirar, peça outro. O token " +
-        "aciona só as ferramentas do DeepSeek (registrado no painel, obedece ao PARAR) e não emite outros tokens.",
+      "Não grave o token em arquivos do projeto nem em commits; ao expirar, peça outro. Ele aciona só as " +
+        "ferramentas do DeepSeek (registrado no painel, obedece ao PARAR) e não emite outros tokens.",
     ].join("\n")
   );
 }
@@ -933,8 +985,10 @@ function missingFiles(ids) {
   );
 }
 
+// Sem o id no cabeçalho: o mesmo arquivo reenviado (id novo) gera exatamente o mesmo texto, e o
+// prefixo do prompt continua batendo no cache de contexto do DeepSeek.
 function fileBlock(f) {
-  return `### Arquivo: ${f.name} (f${f.id})\n\`\`\`\n${f.content}\n\`\`\``;
+  return `### Arquivo: ${f.name}\n\`\`\`\n${f.content}\n\`\`\``;
 }
 
 /**
@@ -976,7 +1030,7 @@ async function material(env, args) {
         if (slot.id == null) continue;
         const f = byId.get(slot.id);
         slot.url = f.dataUrl;
-        slot.label = `${f.name} (f${f.id})`;
+        slot.label = f.name;
       }
     }
     images.push(...slots.map(({ url, label }) => ({ url, label })));
@@ -989,15 +1043,12 @@ async function material(env, args) {
     if (r.missing.length) return { error: missingFiles(r.missing) };
     const texts = r.found.filter((f) => f.kind !== "image");
     // Imagens passadas em `files` também viram imagens (o Claude não precisa separar).
-    for (const f of r.found.filter((f) => f.kind === "image")) images.push({ url: f.dataUrl, label: `${f.name} (f${f.id})` });
+    for (const f of r.found.filter((f) => f.kind === "image")) images.push({ url: f.dataUrl, label: f.name });
     if (texts.length) parts.push(`## Arquivos\n\n${texts.map(fileBlock).join("\n\n")}`);
   }
 
   if (images.length > MAX_IMAGES_PER_CALL) {
     return { error: `Máximo de ${MAX_IMAGES_PER_CALL} imagens por chamada (recebi ${images.length}); divida em etapas ou use deepseek_batch.` };
-  }
-  if (images.length) {
-    parts.push(`## Imagens anexadas (na ordem)\n${images.map((im, i) => `${i + 1}. ${im.label}`).join("\n")}`);
   }
   if (args.use_results != null) {
     const list = asIntList(args.use_results);
@@ -1012,14 +1063,25 @@ async function material(env, args) {
         r.found.map((c) => `### Resultado da chamada ${c.id}${c.step ? ` (${c.step})` : ""}\n${c.result}`).join("\n\n")
     );
   }
+  if (images.length) {
+    parts.push(`## Imagens anexadas (na ordem)\n${images.map((im, i) => `${i + 1}. ${im.label}`).join("\n")}`);
+  }
   return { text: parts.join("\n\n"), images };
 }
 
-function compose(task, context, extra) {
-  const parts = [`## Tarefa\n${task}`];
+// Ordem do prompt: material estável primeiro (arquivos, resultados), tarefa por ÚLTIMO. Num laço
+// que reenvia os mesmos arquivos com um pedido diferente a cada volta, todo o material vira prefixo
+// repetido e bate no cache de contexto do DeepSeek (50× mais barato que entrada nova); com a tarefa
+// na frente, nada depois dela era reaproveitado. A frase inicial é fixa, para não quebrar o prefixo.
+const MATERIAL_FIRST = 'A seguir vem o material de referência; a tarefa está no final, em "## Tarefa".';
+
+function compose(task, context, material) {
+  if (!context && !material) return task;
+  const parts = [MATERIAL_FIRST];
+  if (material) parts.push(material);
   if (context) parts.push(`## Contexto\n${context}`);
-  if (extra) parts.push(extra);
-  return parts.length === 1 ? task : parts.join("\n\n");
+  parts.push(`## Tarefa\n${task}`);
+  return parts.join("\n\n");
 }
 
 // --- DeepSeek via Ledger ---
@@ -1065,7 +1127,15 @@ async function present(ctx, ids, opts = {}) {
     if (s.done && (s.ok || s.partial)) s.raw = await signedUrl(env, ctx.origin, "r", s.id, LINK_TTL_MS);
     if (s.done && opts.deliver) s.deliver = opts.deliver;
   }
-  const result = presentStates(states, ids, opts);
+  // Lote: um único link para todos os itens (o Claude troca ID pelo id), em vez de um por item.
+  // Chamadas de script mantêm um link por item: não custam tokens do Claude, e cópias antigas do
+  // ds.mjs (anteriores ao [ds-meta]) leem os links do texto.
+  let rawTemplate;
+  if (!ctx.script && (opts.batch || ids.length !== 1)) {
+    const linkable = states.filter((s) => s.raw).map((s) => s.id);
+    if (linkable.length) rawTemplate = await groupUrl(env, ctx.origin, linkable, LINK_TTL_MS);
+  }
+  const result = presentStates(states, ids, { ...opts, rawTemplate, perItemLinks: Boolean(ctx.script) });
   if (ctx.script) appendMeta(result, states);
   return result;
 }
@@ -1102,15 +1172,15 @@ function appendMeta(result, states) {
   result.content[0].text += `\n[ds-meta] ${JSON.stringify(meta)}`;
 }
 
-function presentStates(states, ids, { offset = 0, batch = false } = {}) {
+function presentStates(states, ids, { offset = 0, batch = false, rawTemplate, perItemLinks = false } = {}) {
   const pending = states.filter((s) => !s.done);
   const done = states.filter((s) => s.done);
 
   if (!batch && ids.length === 1) {
     const s = states[0];
-    if (!s.done) return toolText(pendingMessage(pending, s.job));
+    if (!s.done) return toolText(pendingMessage(pending));
     if (!s.ok) return failure(s);
-    if (s.deliver === "link") return toolText(linkBody(s, PREVIEW_CHARS) + footer(s));
+    if (s.deliver === "link") return toolText(linkBody(s, PREVIEW_CHARS) + footer(s, false)); // o link já está no corpo
     if (s.kind === "json") return presentJson(s);
     return toolText(page(s, offset, MAX_RETURN_CHARS) + footer(s));
   }
@@ -1126,9 +1196,8 @@ function presentStates(states, ids, { offset = 0, batch = false } = {}) {
   let failed = 0;
   let stopped = 0;
   let truncated = 0;
-  let lastJob;
+  let byLink = false;
   const blocks = states.map((s) => {
-    if (s.job) lastJob = s.job;
     const label = `=== ${s.step || "chamada"} · id ${s.id}`;
     if (!s.done) return `${label}: EM EXECUÇÃO (${s.live_tok || 0} tokens até agora) ===`;
     inTok += s.usage?.prompt_tokens || 0;
@@ -1145,20 +1214,29 @@ function presentStates(states, ids, { offset = 0, batch = false } = {}) {
     const cut = isCut(s);
     if (cut) truncated++;
     let body;
-    if (s.deliver === "link") body = linkBody(s, 300);
-    else if (s.kind === "json") body = clipTo(jsonOrRaw(s.text), budget, s);
+    if (s.deliver === "link" && perItemLinks) body = linkBody(s, 300);
+    else if (s.deliver === "link") {
+      byLink = true;
+      const text = s.text || "";
+      body = `(${text.length} caracteres; prévia)\n${text.slice(0, 300)}${text.length > 300 ? "\n[…]" : ""}`;
+    } else if (s.kind === "json") body = clipTo(jsonOrRaw(s.text), budget, s);
     else body = page(s, 0, budget);
-    const raw = s.deliver === "link" ? "" : ` · raw: ${s.raw}`; // no modo link o URL já está no corpo
+    const raw = perItemLinks && s.deliver !== "link" && s.raw ? ` · raw: ${s.raw}` : "";
     return `${label}${cut ? " (CORTADO)" : ""}${raw} ===\n${body}`;
   });
 
   const head = stopped ? `${STOP_MESSAGE}\n\n` : "";
   const tail = pending.length ? `\n\n${pendingMessage(pending)}` : "";
+  // Só os contadores diferentes de zero, e um link para o lote inteiro.
+  const counts = [`ok=${done.length - failed}`];
+  if (failed - stopped) counts.push(`erro=${failed - stopped}`);
+  if (stopped) counts.push(`interrompidas=${stopped}`);
+  if (pending.length) counts.push(`pendentes=${pending.length}`);
+  if (truncated) counts.push(`cortadas=${truncated}`);
+  const how = byLink ? '; baixe com curl -s -o ARQUIVO "URL" ou leia aqui com deepseek_wait ids=[id] deliver="inline"' : "";
+  const links = rawTemplate ? `\n[raw de cada item: ${rawTemplate} (troque ID pelo id do item${how})]` : "";
   const summary =
-    `\n\n[ds lote · ${states.length} chamadas · ok=${done.length - failed} · erro=${failed - stopped} · ` +
-    `interrompidas=${stopped} · pendentes=${pending.length} · cortadas=${truncated} · in=${inTok} · out=${outTok} · ` +
-    `≈US$ ${fmtUsd(cost)}]` +
-    jobLine(lastJob);
+    `\n\n[ds lote · ${states.length} chamadas · ${counts.join(" · ")} · in=${inTok} · out=${outTok} · ≈US$ ${fmtUsd(cost)}]` + links;
   return {
     content: [{ type: "text", text: head + blocks.join("\n\n") + summary + tail }],
     isError: stopped > 0 || (done.length === states.length && failed === states.length),
@@ -1180,7 +1258,7 @@ function presentJson(s) {
     return toolText(
       `[JSON válido com ${out.length} caracteres: grande demais para esta resposta. Baixe com: ` +
         `curl -s -o ARQUIVO "${s.raw}". Início:]\n${out.slice(0, PREVIEW_CHARS)}\n[…]` +
-        footer(s)
+        footer(s, false)
     );
   }
   return toolText(out + footer(s));
@@ -1235,21 +1313,18 @@ function page(s, offset, limit) {
   if (from === 0 && to === text.length) return chunk;
   const more =
     to < text.length
-      ? ` Continue com deepseek_wait ids=[${s.id}] offset=${to} (ou deepseek_task task="__wait__ ${s.id} offset=${to}"), ` +
-        "ou baixe tudo pelo link raw."
+      ? ` Continue com deepseek_wait ids=[${s.id}] offset=${to}, ou baixe tudo pelo link raw.`
       : "";
   return `${chunk}\n\n[Trecho: caracteres ${from}–${to} de ${text.length}.${more}]`;
 }
 
-function pendingMessage(pending, job) {
+// Curto de propósito: o Claude lê isto a cada espera, e as regras completas já estão nas instruções.
+function pendingMessage(pending) {
   const ids = pending.map((s) => s.id).join(", ");
   const live = pending.reduce((a, s) => a + (s.live_tok || 0), 0);
   return (
-    `⏳ AINDA EM EXECUÇÃO no servidor: ids=[${ids}] (${live} tokens gerados até agora). ` +
-    `Chame deepseek_wait com ids=[${ids}] (repita até concluir). ` +
-    `Sem deepseek_wait na sua lista: deepseek_task com task="__wait__ ${ids.replace(/ /g, "")}". ` +
-    "NÃO refaça a tarefa nem a execute por conta própria: o resultado não se perde." +
-    jobLine(job)
+    `⏳ AINDA EM EXECUÇÃO no servidor: ids=[${ids}] (${live} tokens até agora). ` +
+    `Chame deepseek_wait com ids=[${ids}]; não refaça a tarefa: o resultado não se perde.`
   );
 }
 
@@ -1258,23 +1333,23 @@ function failure(r) {
     const partial = r.partial ? `\n\nSaída parcial até a interrupção:\n${r.partial.slice(0, MAX_RETURN_CHARS)}` : "";
     return toolError(STOP_MESSAGE + partial + jobLine(r.job));
   }
-  return toolError(r.error + jobLine(r.job));
+  return toolError(r.error);
 }
 
-function footer(r) {
+function footer(r, withRaw = true) {
   const u = r.usage || {};
   const warn = cutWarning(r);
   const secs = r.ended && r.started ? ` · ${Math.round((r.ended - r.started) / 1000)}s` : "";
-  const raw = r.raw ? ` · raw: ${r.raw}` : "";
+  const raw = withRaw && r.raw ? ` · raw: ${r.raw}` : "";
   return (
     `${warn}\n\n[ds id=${r.id} · fim=${r.finish} · in=${u.prompt_tokens ?? "?"} · out=${u.completion_tokens ?? "?"} · ` +
-    `≈US$ ${fmtUsd(r.cost)}${secs}${raw}]` +
-    jobLine(r.job)
+    `≈US$ ${fmtUsd(r.cost)}${secs}${raw}]`
   );
 }
 
+// Total acumulado do job: só no aviso de PARAR (em toda resposta seria repetição; o total fica em
+// deepseek_usage e no painel). Sem job nomeado, o acumulado misturaria chamadas sem relação entre si.
 function jobLine(job) {
-  // Sem job nomeado, o acumulado misturaria chamadas sem relação entre si.
   if (!job || !job.calls || job.name === "(sem job)") return "";
   return `\n[job "${job.name}": ${job.calls} chamadas · in=${job.in_tok} · out=${job.out_tok} · ≈US$ ${fmtUsd(job.cost)}]`;
 }

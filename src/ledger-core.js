@@ -392,7 +392,7 @@ export class LedgerCore {
   summary() {
     const now = Date.now();
     const SUMS = `COUNT(*) AS calls, COALESCE(SUM(in_tok), 0) AS in_tok, COALESCE(SUM(out_tok), 0) AS out_tok,
-                  COALESCE(SUM(cost), 0) AS cost`;
+                  COALESCE(SUM(cache_tok), 0) AS cache_tok, COALESCE(SUM(cost), 0) AS cost`;
     const totals = (since) =>
       since ? this.rows(`SELECT ${SUMS} FROM calls WHERE started >= ?`, since)[0] : this.rows(`SELECT ${SUMS} FROM calls`)[0];
 

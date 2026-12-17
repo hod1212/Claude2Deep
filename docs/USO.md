@@ -135,6 +135,8 @@ Cada palavra que o Claude **escreve** custa caro para o seu plano. Por isso o Cl
 - **Arquivos por link (Claude Code):** em vez de copiar o conteúdo de um arquivo para dentro do pedido, o Claude pede um link de envio (`deepseek_upload_url`), manda os arquivos com um comando `curl` e passa só os ids (`files: ["f12"]`). Para "gere testes para cada arquivo de src/", usa `item_files`: um item do lote por arquivo.
 - **Reaproveitar resultados (`use_results`):** para encadear etapas (rascunho → crítica → versão final), o Claude passa o id da etapa anterior, e o servidor insere o texto sozinho.
 - **Salvar sem reescrever:** para gravar um resultado num arquivo, o Claude baixa pelo link `raw` com `curl -o`, em vez de digitar o texto de novo.
+- **Um comando em vez de quatro (Claude Code):** com terminal, o Claude usa o cliente `ds.mjs`: um único comando envia os arquivos, chama o DeepSeek, espera e grava o resultado. Com `--apply`, os arquivos de código da resposta já são gravados nos lugares certos. O Claude lê só uma linha de resumo. Veja a próxima seção.
+- **Cache do DeepSeek:** o servidor monta o pedido com o material fixo (arquivos) primeiro e a tarefa por último. Quando os mesmos arquivos voltam em outra etapa, o DeepSeek cobra 50 vezes menos por essa parte. O painel mostra a porcentagem da entrada que veio do cache.
 
 Você não precisa pedir nada disso: o servidor explica essas técnicas ao Claude. Mas pode reforçar: *"envie os arquivos por link em vez de colar"*.
 
@@ -165,11 +167,16 @@ Pedidos que acionam isso:
 
 > Gere a documentação de todos os arquivos de src/ com o DeepSeek, via script, salvando em docs/api/.
 
+**Gravar o código direto (`--apply`):** quando o DeepSeek devolve vários arquivos, cada um vem marcado com o caminho (`### src/a.js`). O `--apply` grava cada bloco no arquivo indicado, sem o Claude copiar nada. Por segurança, ele não grava fora da pasta do projeto nem dentro de `.git`, e não grava nada se a resposta veio cortada ou sem os marcadores; nesses casos a resposta fica guardada em `ds-saida/` para o Claude examinar. Revise as mudanças com `git diff` antes de aceitar.
+
 Comandos do cliente (o Claude conhece; ficam aqui como referência):
 
 ```bash
+node ds.mjs check                                   # a credencial ainda vale?
 node ds.mjs task --task-file pedido.md --files src/a.js --preset code --out resposta.md
-node ds.mjs batch --task-file pedido.md --item-files src/*.js --out-dir saida/
+node ds.mjs task --task-file pedido.md --files src/a.js --preset code --apply   # grava os arquivos de código
+node ds.mjs apply resposta.md --dry-run             # mostra o que seria gravado de uma resposta salva
+node ds.mjs batch --task-file pedido.md --item-files "src/*.js" --out-dir saida/
 node ds.mjs task --task "descreva a tela" --images tela.png --reasoning off --out desc.md
 node ds.mjs usage
 ```
